@@ -264,10 +264,10 @@ This runs the current contents of `main`; review the approved script before exec
 
 | Choice | Action |
 | --- | --- |
-| 1 | Full setup: system baseline, selected modules, Windows Update and detected vendor update tools |
+| 1 | Full setup: system baseline, selected modules, Windows Update and detected vendor update scans |
 | 2 | Run only the software modules selected during intake |
 | 3 | Run only the system baseline |
-| 4 | Run only Windows and vendor updates |
+| 4 | Run only Windows updates and vendor update scans |
 | 5 | Read-only audit and ticket report; no installation or configuration changes |
 | 6 | Open the separate Handover Check for device validation and selective repairs |
 | 7 | Create a ticket report from the current inventory |
@@ -284,9 +284,40 @@ This runs the current contents of `main`; review the approved script before exec
 | 5 | Offers OpenVPN Connect; does not join an AD domain |
 | 6 | Audit only; cannot be combined with configuration modules |
 
-A normal setup also starts/checks Windows Update and detected HP/Dell update tools. Review the technical note and warnings. Restart when the device name or updates require it, then verify the result.
+A normal setup also installs available Windows updates and launches detected HP/Dell tools for update scans. Review the scan results and technical note; this script does not install vendor drivers or firmware. Restart when the device name or Windows updates require it, then verify the result.
 
 The Handover Check remains separate. Its `F` action offers repairable warnings and failures so you can select only the items to fix. If its script is not beside Lipa-Deploy, the dashboard downloads it to a temporary file and removes it after use. If audit-only was selected during intake, baseline and update actions require explicit confirmation before making changes.
+
+#### Reuse customer details and skip deployment stages
+
+When running both scripts for the same device, pass the intake values to
+Lipa-Deploy once. Values supplied on the command line are used as-is rather
+than prompted again, and the dashboard's Handover Check receives the available
+customer, ticket, end-user and hostname details. When launching Handover Check
+separately, pass its existing `-CustomerName`, `-TicketNr`, `-CustomerUser`
+and `-ExpectedHostname` parameters to reuse the same information.
+
+```powershell
+.\checks\Lipa-Deploy.ps1 -CustomerName "Klant" -CustomerAbbreviation "KLNT" `
+  -TicketNumber "TICKET-123" -ComputerName "KLNT-PC01" -Modules 1,2
+```
+
+For a run where the colleague's script already handled intake, use
+`-SkipIntake`. Missing customer/ticket values receive report-safe defaults,
+the current computer name is retained, no local end-user account is created,
+and no software modules are selected unless `-Modules` is supplied. The
+dashboard remains interactive.
+
+```powershell
+.\checks\Lipa-Deploy.ps1 -SkipIntake -Modules 3 `
+  -SkipBaseline -SkipWindowsUpdates -SkipVendorUpdateScans
+```
+
+The skip switches can also be used independently: `-SkipBaseline`,
+`-SkipWindowsUpdates`, and `-SkipVendorUpdateScans`. The last switch skips the
+HP/Dell vendor scan; those tools are scanned/opened for review and this script
+does not install vendor drivers or firmware updates. The normal interactive
+intake and dashboard workflow remains the default.
 
 ### Finish the end-user profile
 

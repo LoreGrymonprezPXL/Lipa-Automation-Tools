@@ -10,14 +10,41 @@ param(
     [string]$CustomerName,
     [string]$CustomerAbbreviation,
     [string]$TicketNumber,
-    [string]$ComputerName
+    [string]$ComputerName,
+    [ValidateSet('1', '2', '3', '4', '5', '6')]
+    [string[]]$Modules,
+    [switch]$SkipIntake,
+    [switch]$SkipBaseline,
+    [switch]$SkipWindowsUpdates,
+    [switch]$SkipVendorUpdateScans
 )
 
 $ErrorActionPreference = 'Stop'
+$script:OriginalScriptText = if (-not $PSCommandPath) {
+    $MyInvocation.MyCommand.Definition
+}
+else {
+    $null
+}
+$script:StartupParameters = @{}
+foreach ($parameterName in $PSBoundParameters.Keys) {
+    $parameterValue = $PSBoundParameters[$parameterName]
+    if ($parameterValue -is [switch]) {
+        $parameterValue = [bool]$parameterValue
+    }
+    $script:StartupParameters[$parameterName] = $parameterValue
+}
+$script:ModulesWereProvided = $PSBoundParameters.ContainsKey('Modules')
 $script:Actions = New-Object 'System.Collections.Generic.List[object]'
 $script:Warnings = New-Object 'System.Collections.Generic.List[string]'
 $script:Credentials = New-Object 'System.Collections.Generic.List[object]'
 $script:SelectedModules = @()
+$script:CustomerName = $CustomerName
+$script:CustomerAbbreviation = $CustomerAbbreviation
+$script:TicketNumber = $TicketNumber
+$script:ComputerName = $ComputerName
+$script:EndUser = $null
+$script:EndUserIsAdmin = $false
 $script:IsAuditOnly = $false
 $script:NeedReboot = $false
 $script:UpdateNote = ''
@@ -184,18 +211,26 @@ function Test-Administrator {
 }
 
 function Start-ElevatedCopy {
+    $parameterXml = [Management.Automation.PSSerializer]::Serialize($script:StartupParameters)
+    $parameterBase64 = [Convert]::ToBase64String(
+        [Text.Encoding]::Unicode.GetBytes($parameterXml)
+    )
+    $invokeParameters = '$p=[Management.Automation.PSSerializer]::Deserialize([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(''' +
+        $parameterBase64 + '''))); '
+
     if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-        $source = "& '" + $PSCommandPath.Replace("'", "''") + "'"
+        $source = $invokeParameters + "& '" + $PSCommandPath.Replace("'", "''") + "' @p"
     }
     else {
-        $source = $MyInvocation.MyCommand.Definition
-        if ([string]::IsNullOrWhiteSpace($source)) {
+        $scriptText = $script:OriginalScriptText
+        if ([string]::IsNullOrWhiteSpace($scriptText)) {
             throw 'Elevation via irm | iex kon niet gestart worden. Start PowerShell als administrator en voer het opnieuw uit.'
         }
-        $sourceBytes = [Text.Encoding]::UTF8.GetBytes($source)
+        $sourceBytes = [Text.Encoding]::UTF8.GetBytes($scriptText)
         $sourceBase64 = [Convert]::ToBase64String($sourceBytes)
-        $source = '$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' +
-            $sourceBase64 + ''')); Invoke-Expression $s'
+        $source = $invokeParameters +
+            '$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' +
+            $sourceBase64 + ''')); $b=[scriptblock]::Create($s); & $b @p'
     }
 
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
@@ -247,9 +282,31 @@ function Get-DeviceProfile {
 function Read-Intake {
     param($Profile)
 
-    $script:CustomerName = Read-Default 'Klantnaam' 'Nieuwe klant'
-    $script:CustomerAbbreviation = (Read-Default 'Klantafkorting' 'LIPA').ToUpperInvariant()
-    $script:TicketNumber = Read-Default 'Ticketnummer' 'Geen ticketnummer opgegeven'
+    if ([string]::IsNullOrWhiteSpace($script:CustomerName)) {
+        $script:CustomerName = if ($SkipIntake) {
+            'Nieuwe klant'
+        }
+        else {
+            Read-Default 'Klantnaam' 'Nieuwe klant'
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($script:CustomerAbbreviation)) {
+        $script:CustomerAbbreviation = if ($SkipIntake) {
+            'LIPA'
+        }
+        else {
+            Read-Default 'Klantafkorting' 'LIPA'
+        }
+    }
+    $script:CustomerAbbreviation = $script:CustomerAbbreviation.Trim().ToUpperInvariant()
+    if ([string]::IsNullOrWhiteSpace($script:TicketNumber)) {
+        $script:TicketNumber = if ($SkipIntake) {
+            'Geen ticketnummer opgegeven'
+        }
+        else {
+            Read-Default 'Ticketnummer' 'Geen ticketnummer opgegeven'
+        }
+    }
 
     if ($script:CustomerAbbreviation.Length -gt 8) {
         $nameDefault = $script:CustomerAbbreviation.Substring(0, 8) + '-PC01'
@@ -258,20 +315,37 @@ function Read-Intake {
         $nameDefault = $script:CustomerAbbreviation + '-PC01'
     }
 
-    $suggestedName = if ($ComputerName) { $ComputerName } else { $nameDefault }
-    while ($true) {
-        $candidate = Read-Default 'Gewenste toestelnaam (max. 15 tekens)' $suggestedName
-        if ($candidate.Length -le 15 -and
-            $candidate -match '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$') {
-            $script:ComputerName = $candidate.ToUpperInvariant()
-            break
+    if ([string]::IsNullOrWhiteSpace($script:ComputerName)) {
+        if ($SkipIntake) {
+            $script:ComputerName = $env:COMPUTERNAME
         }
-        Write-Status 'Ongeldige naam. Gebruik 1-15 letters, cijfers of koppeltekens; geen koppelteken vooraan of achteraan.' 'WARN'
+        else {
+            $suggestedName = $nameDefault
+            while ($true) {
+                $candidate = Read-Default 'Gewenste toestelnaam (max. 15 tekens)' $suggestedName
+                if ($candidate.Length -le 15 -and
+                    $candidate -match '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$') {
+                    $script:ComputerName = $candidate.ToUpperInvariant()
+                    break
+                }
+                Write-Status 'Ongeldige naam. Gebruik 1-15 letters, cijfers of koppeltekens; geen koppelteken vooraan of achteraan.' 'WARN'
+            }
+        }
+    }
+    else {
+        $script:ComputerName = $script:ComputerName.Trim().ToUpperInvariant()
+        if ($script:ComputerName.Length -gt 15 -or
+            $script:ComputerName -notmatch '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$') {
+            throw 'Ongeldige toestelnaam. Gebruik 1-15 letters, cijfers of koppeltekens; geen koppelteken vooraan of achteraan.'
+        }
     }
 
-    $createUser = Read-YesNo 'Een lokale eindgebruiker aanmaken? Kies nee voor Entra ID/domein' $true
-    $script:EndUser = $null
-    $script:EndUserIsAdmin = $false
+    $createUser = if ($SkipIntake) {
+        $false
+    }
+    else {
+        Read-YesNo 'Een lokale eindgebruiker aanmaken? Kies nee voor Entra ID/domein' $true
+    }
 
     if ($createUser) {
         while ($true) {
@@ -285,6 +359,21 @@ function Read-Intake {
 
         $rights = (Read-Host 'Rechten: [S] Standaardgebruiker (standaard) of [A] Administrator [S]').Trim()
         $script:EndUserIsAdmin = $rights -match '^(a|admin|administrator)$'
+    }
+
+    if ($script:ModulesWereProvided) {
+        $items = @($Modules | Select-Object -Unique)
+        if ($items -contains '6' -and $items.Count -gt 1) {
+            throw 'Audit-only module 6 kan niet samen met wijzigingsmodules gekozen worden.'
+        }
+        $script:SelectedModules = $items
+        $script:IsAuditOnly = $items -contains '6'
+        return
+    }
+    if ($SkipIntake) {
+        $script:SelectedModules = @()
+        $script:IsAuditOnly = $false
+        return
     }
 
     Write-Host ''
@@ -581,9 +670,10 @@ function Install-BasicSoftware {
 }
 
 function Install-Office365 {
-    $directory = 'C:\Temp\Office'
-
     Invoke-DeployStep 'Microsoft 365 Apps installeren' {
+        $directory = Join-Path $env:TEMP (
+            'Lipa-Office-' + [guid]::NewGuid().ToString('N')
+        )
         New-Item -Path $directory -ItemType Directory -Force | Out-Null
         $setup = Join-Path $directory 'setup.exe'
         $config = Join-Path $directory 'config.xml'
@@ -729,6 +819,14 @@ function Invoke-VpnPreparation {
     }
 }
 
+function Test-SystemRebootPending {
+    $paths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+    )
+    return @($paths | Where-Object { Test-Path -LiteralPath $_ }).Count -gt 0
+}
+
 function Invoke-WindowsUpdates {
     Invoke-DeployStep 'Windows Updates controleren en starten' {
         $module = Get-Module -ListAvailable -Name PSWindowsUpdate |
@@ -745,6 +843,7 @@ function Invoke-WindowsUpdates {
             else {
                 Install-WindowsUpdate -AcceptAll -IgnoreReboot -Confirm:$false `
                     -ErrorAction Stop | Out-Null
+                if (Test-SystemRebootPending) { $script:NeedReboot = $true }
                 $script:UpdateNote = "$($updates.Count) openstaande update(s) via PSWindowsUpdate aangeboden."
                 Add-Action 'Windows Updates gestart' @($script:UpdateNote)
             }
@@ -971,8 +1070,7 @@ function Get-HardwareInventory {
     $fastStartup = (Get-ItemProperty `
         'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' `
         -ErrorAction SilentlyContinue).HiberbootEnabled
-    $rebootPending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
-        (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    $rebootPending = Test-SystemRebootPending
 
     $language = 'Niet beschikbaar'
     try {
@@ -1165,9 +1263,36 @@ function New-TicketOutput {
     }
 }
 
+function Invoke-ConfiguredBaseline {
+    if ($SkipBaseline) {
+        Add-Action 'Systeem-baseline overgeslagen' @('De -SkipBaseline-optie is actief.')
+        Write-Status 'Systeem-baseline overgeslagen op verzoek.' 'INFO'
+        return
+    }
+    Set-SystemBaseline
+}
+
+function Invoke-ConfiguredUpdates {
+    if ($SkipWindowsUpdates) {
+        Add-Action 'Windows Updates overgeslagen' @('De -SkipWindowsUpdates-optie is actief.')
+        Write-Status 'Windows Updates overgeslagen op verzoek.' 'INFO'
+    }
+    else {
+        Invoke-WindowsUpdates
+    }
+
+    if ($SkipVendorUpdateScans) {
+        Add-Action 'Fabrikantupdatescan overgeslagen' @('De -SkipVendorUpdateScans-optie is actief.')
+        Write-Status 'Fabrikantupdatescan overgeslagen op verzoek.' 'INFO'
+    }
+    else {
+        Start-VendorUpdateTools
+    }
+}
+
 function Invoke-Deployment {
     if (-not $script:IsAuditOnly) {
-        Set-SystemBaseline
+        Invoke-ConfiguredBaseline
 
         if ($script:SelectedModules -contains '1') { Install-BasicSoftware }
         if ($script:SelectedModules -contains '2') { Install-Office365 }
@@ -1179,8 +1304,7 @@ function Invoke-Deployment {
         }
         if ($script:SelectedModules -contains '5') { Invoke-VpnPreparation }
 
-        Invoke-WindowsUpdates
-        Start-VendorUpdateTools
+        Invoke-ConfiguredUpdates
     }
     else {
         Add-Action 'Alleen audit uitgevoerd' @(
@@ -1269,7 +1393,20 @@ function Invoke-HandoverCheck {
 
         $handoverScript = Get-Content -LiteralPath $handoverPath -Raw -ErrorAction Stop
         $handoverBlock = [scriptblock]::Create($handoverScript)
-        & $handoverBlock -CustomerName $script:CustomerName -TicketNr $script:TicketNumber -CustomerUser $script:EndUser -ExpectedHostname $script:ComputerName
+        $handoverParameters = @{}
+        if (-not [string]::IsNullOrWhiteSpace($script:CustomerName)) {
+            $handoverParameters.CustomerName = $script:CustomerName
+        }
+        if (-not [string]::IsNullOrWhiteSpace($script:TicketNumber)) {
+            $handoverParameters.TicketNr = $script:TicketNumber
+        }
+        if (-not [string]::IsNullOrWhiteSpace($script:EndUser)) {
+            $handoverParameters.CustomerUser = $script:EndUser
+        }
+        if (-not [string]::IsNullOrWhiteSpace($script:ComputerName)) {
+            $handoverParameters.ExpectedHostname = $script:ComputerName
+        }
+        & $handoverBlock @handoverParameters
     }
     finally {
         if ($temporaryPath -and (Test-Path -LiteralPath $temporaryPath)) {
@@ -1286,12 +1423,22 @@ function Show-DeployDashboard {
     Write-Host '| 1  Volledige configuratie (baseline, modules en updates) |'
     Write-Host '| 2  Alleen de geselecteerde softwaremodules              |'
     Write-Host '| 3  Alleen systeem-baseline                               |'
-    Write-Host '| 4  Alleen Windows- en fabrikantupdates                  |'
+    Write-Host '| 4  Alleen Windows-updates en fabrikantupdatescans       |'
     Write-Host '| 5  Alleen controleren en ticketrapport maken             |'
     Write-Host '| 6  Handover Check openen (controle en gericht herstel)   |'
     Write-Host '| 7  Ticketrapport maken van de huidige toestand           |'
     Write-Host '| Q  Stoppen                                                |'
     Write-Host '+----------------------------------------------------------+' -ForegroundColor Cyan
+    $skipOptions = @()
+    if ($SkipBaseline) { $skipOptions += 'baseline' }
+    if ($SkipWindowsUpdates) { $skipOptions += 'Windows Updates' }
+    if ($SkipVendorUpdateScans) { $skipOptions += 'fabrikantupdatescan' }
+    if ($skipOptions.Count -gt 0) {
+        Write-Host "Overgeslagen: $($skipOptions -join ', ')" -ForegroundColor Yellow
+    }
+    if ($SkipIntake) {
+        Write-Host 'Intake overgeslagen: huidige toestelnaam behouden; geen lokaal account of modules tenzij expliciet gekozen.' -ForegroundColor Yellow
+    }
     Write-Host 'M365-aanmelding en SOS Lipa rond je af in de eindgebruikerssessie.' -ForegroundColor Yellow
     Write-Host ''
 }
@@ -1336,13 +1483,12 @@ function Invoke-DashboardAction {
         }
         '3' {
             if (-not (Confirm-DeployChanges 'de systeem-baseline')) { return }
-            Set-SystemBaseline
+            Invoke-ConfiguredBaseline
             [void](Get-HardwareInventory)
         }
         '4' {
             if (-not (Confirm-DeployChanges 'Windows- en fabrikantupdates')) { return }
-            Invoke-WindowsUpdates
-            Start-VendorUpdateTools
+            Invoke-ConfiguredUpdates
             [void](Get-HardwareInventory)
         }
         '5' {

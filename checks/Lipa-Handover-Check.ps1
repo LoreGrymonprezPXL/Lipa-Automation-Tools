@@ -33,14 +33,14 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Gaming', 'Werk')][string]$PcType,
+    [string]$PcType,
     [string]$CustomerName,
     [string]$TicketNr,
     [string]$CustomerUser,
-    [string]$AdminUser = 'Clientadmin',
+    [string]$AdminUser,
     [string]$ExpectedHostname,
     [int]$Days = 14,
-    [string]$OutDir = 'C:\temp',
+    [string]$OutDir,
     [string[]]$Run,
     [switch]$VerifyOnly,
     [switch]$FromClipboard,
@@ -51,83 +51,69 @@ param(
     [switch]$NoClear
 )
 
+$script:OriginalScriptText = if (-not $PSCommandPath) {
+    $MyInvocation.MyCommand.Definition
+}
+else {
+    $null
+}
+$script:StartupParameters = @{}
+foreach ($parameterName in $PSBoundParameters.Keys) {
+    $parameterValue = $PSBoundParameters[$parameterName]
+    if ($parameterValue -is [switch]) { $parameterValue = [bool]$parameterValue }
+    $script:StartupParameters[$parameterName] = $parameterValue
+}
+$bootstrapDirectory = Join-Path $env:TEMP 'LipaEndpointBootstrap'
+New-Item -Path $bootstrapDirectory -ItemType Directory -Force -ErrorAction Stop | Out-Null
+$bootstrapPath = if ($PSScriptRoot) {
+    Join-Path (Join-Path $PSScriptRoot 'endpoint') 'Bootstrap.ps1'
+}
+else {
+    Join-Path $bootstrapDirectory 'Bootstrap.ps1'
+}
+if (-not $PSScriptRoot) {
+    $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
+    try {
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        }
+        Invoke-WebRequest `
+            -Uri 'https://raw.githubusercontent.com/LoreGrymonprezPXL/Lipa-Automation-Tools/refs/heads/main/checks/endpoint/Bootstrap.ps1' `
+            -OutFile $bootstrapPath -UseBasicParsing -ErrorAction Stop
+    }
+    finally {
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
+        }
+    }
+    Unblock-File -LiteralPath $bootstrapPath -ErrorAction SilentlyContinue
+}
+. $bootstrapPath
+$script:EndpointConfig = Import-LipaEndpointRuntime -ApplicationRoot $PSScriptRoot
+if (-not (Test-LipaAdministrator)) {
+    Start-LipaElevatedProcess -ScriptPath $PSCommandPath `
+        -ScriptText $script:OriginalScriptText `
+        -Parameters $script:StartupParameters | Out-Null
+    return
+}
+if (-not $AdminUser) { $AdminUser = $script:EndpointConfig.Handover.AdminUser }
+if (-not $OutDir) { $OutDir = $script:EndpointConfig.Handover.OutputDirectory }
+
 # ============================================================================
 # CONFIG
 # ============================================================================
-$MaxHostnameLength = 15
-$SplashtopUrl = 'https://my.splashtop.eu/sos/packages/download/XW2PS2PZ5KSKEU'
-$SplashtopDesktopName = 'SOS Lipa.exe'
-$MinPasswordLength = $null      # bv. 8      ($null = niet aanraken)
-$MaxPasswordAgeDays = $null     # bv. 0 = nooit verlopen, 90
-
-# Pakketcatalogus (Default = voorgeselecteerd voor die PcType, Vendor = enkel op dat merk)
-$AppCatalog = @(
-    @{ Name = 'Splashtop SOS (Lipa)';  Special = 'Splashtop'; Default = 'Werk', 'Gaming' },
-    @{ Name = 'RustDesk';              Winget = 'RustDesk.RustDesk'; Choco = 'rustdesk'; Match = '*RustDesk*'; Default = 'Werk' },
-    @{ Name = 'Mozilla Firefox';       Winget = 'Mozilla.Firefox'; Choco = 'firefox'; Match = '*Firefox*'; Default = 'Werk', 'Gaming' },
-    @{ Name = 'Google Chrome';         Winget = 'Google.Chrome'; Choco = 'googlechrome'; Match = '*Google Chrome*'; Default = 'Werk', 'Gaming' },
-    @{ Name = 'Adobe Acrobat Reader';  Winget = 'Adobe.Acrobat.Reader.64-bit'; Choco = 'adobereader'; Match = '*Acrobat*'; Default = 'Werk', 'Gaming' },
-    @{ Name = 'Foxit PDF Reader';      Winget = 'Foxit.FoxitReader'; Choco = 'foxitreader'; Match = '*Foxit*'; Default = 'Werk' },
-    @{ Name = 'Belgian eID middleware'; Winget = 'BelgianGovernment.eIDmiddleware'; Choco = 'eid-belgium', 'belgian-eid-middleware'; Match = '*eID*Middleware*|*Belgium eID*'; Default = 'Werk' },
-    @{ Name = 'Belgian eID viewer';    Winget = 'BelgianGovernment.eIDViewer'; Choco = 'eid-belgium-viewer', 'belgian-eid-viewer'; Match = '*eID*Viewer*'; Default = 'Werk' },
-    @{ Name = 'OpenVPN Connect';       Winget = 'OpenVPNTechnologies.OpenVPNConnect'; Choco = 'openvpn-connect'; Match = '*OpenVPN Connect*'; Default = 'Werk' },
-    @{ Name = 'VLC media player';      Winget = 'VideoLAN.VLC'; Choco = 'vlc'; Match = '*VLC*'; Default = 'Werk', 'Gaming' },
-    @{ Name = 'Microsoft 365 Apps (licentie nodig)'; Winget = 'Microsoft.Office'; Choco = 'office365business', 'office365proplus'; Match = '*Microsoft 365*|*Office 16*'; Default = @(); Job = 'Office' },
-    @{ Name = 'Steam';                 Winget = 'Valve.Steam'; Choco = 'steam'; Match = '*Steam*'; Default = 'Gaming'; GamingOnly = $true },
-    @{ Name = 'Epic Games Launcher';   Winget = 'EpicGames.EpicGamesLauncher'; Choco = 'epicgameslauncher'; Match = '*Epic Games Launcher*'; Default = 'Gaming'; GamingOnly = $true },
-    @{ Name = 'Discord';               Winget = 'Discord.Discord'; Choco = 'discord'; Match = '*Discord*'; Default = @(); GamingOnly = $true },
-    @{ Name = 'HP programmable key';   Winget = '9MW15F21R5G8'; Default = 'Werk'; Vendor = 'HP' },
-    @{ Name = 'HP Support Assistant';  Choco = 'hpsupportassistant'; Match = '*HP Support Assistant*'; Default = 'Werk'; Vendor = 'HP' },
-    @{ Name = 'HP Image Assistant';    Winget = 'HP.ImageAssistant'; Choco = 'hpimageassistant'; Match = '*HP Image Assistant*'; Default = 'Werk'; Vendor = 'HP' }
-)
-
-# Debloat: WHITELIST van wat weg mag (alles wat hier niet in staat blijft ongemoeid). Level 1 licht, 2 medium, 3 zwaar.
-$DebloatRules = @(
-    @{ Level = 1; Kind = 'Win32'; Pattern = 'McAfee*';      Why = 'Trial antivirus' },
-    @{ Level = 1; Kind = 'Win32'; Pattern = 'WebAdvisor*';  Why = 'McAfee adware' },
-    @{ Level = 1; Kind = 'Win32'; Pattern = 'Norton*';      Why = 'Trial antivirus' },
-    @{ Level = 1; Kind = 'Win32'; Pattern = 'Avast*';       Why = 'Concurrerend antivirus' },
-    @{ Level = 1; Kind = 'Win32'; Pattern = 'AVG*';         Why = 'Concurrerend antivirus' },
-    @{ Level = 1; Kind = 'Win32'; Pattern = 'WildTangent*'; Why = 'Spelletjes-adware' },
-    @{ Level = 1; Kind = 'Win32'; Pattern = 'ExpressVPN*';  Why = 'Trial VPN' },
-    @{ Level = 1; Kind = 'Win32'; Pattern = 'Dropbox promotion*'; Why = 'OEM promo' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*CandyCrush*';  Why = 'Promo-spel' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*BubbleWitch*'; Why = 'Promo-spel' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*FarmVille*';   Why = 'Promo-spel' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*MarchofEmpires*'; Why = 'Promo-spel' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*RoyalRevolt*'; Why = 'Promo-spel' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*TikTok*';      Why = 'Promo-app' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*Disney*';      Why = 'Promo-app' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*Netflix*';     Why = 'Promo-app' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*Facebook*';    Why = 'Promo-app' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*Instagram*';   Why = 'Promo-app' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*Twitter*';     Why = 'Promo-app' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*Hulu*';        Why = 'Promo-app' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*Booking*';     Why = 'Promo-app' },
-    @{ Level = 1; Kind = 'Appx';  Pattern = '*AmazonPrimeVideo*'; Why = 'Promo-app' },
-    @{ Level = 2; Kind = 'Appx';  Pattern = 'Microsoft.MicrosoftSolitaireCollection'; Why = 'Spelletjes' },
-    @{ Level = 2; Kind = 'Appx';  Pattern = 'Microsoft.Getstarted';  Why = 'Tips' },
-    @{ Level = 2; Kind = 'Appx';  Pattern = 'Microsoft.549981C3F5F10';     Why = 'Cortana' },
-    @{ Level = 2; Kind = 'Appx';  Pattern = 'Microsoft.MixedReality.Portal';  Why = 'Mixed Reality' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = '*Spotify*';     Why = 'Optionele media-app' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'Clipchamp*';    Why = 'Optionele videobewerker' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'Microsoft.BingNews';    Why = 'Nieuws' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'Microsoft.BingWeather'; Why = 'Weer' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'Microsoft.People';      Why = 'Contacten-app' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'Microsoft.YourPhone';   Why = 'Phone Link' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'Microsoft.WindowsMaps'; Why = 'Kaarten' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'Microsoft.Copilot';     Why = 'Copilot-app' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'MicrosoftCorporationII.MicrosoftFamily'; Why = 'Family' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'Microsoft.Windows.DevHome'; Why = 'Dev Home' },
-    @{ Level = 3; Kind = 'Appx';  Pattern = 'Microsoft.BingSearch';  Why = 'Bing-zoeken' }
-)
+$MaxHostnameLength = $script:EndpointConfig.Profiles.Werk.MaxHostnameLength
+$SplashtopUrl = $script:EndpointConfig.Integrations.SplashtopUrl
+$SplashtopDesktopName = $script:EndpointConfig.Integrations.SplashtopDesktopName
+$MinPasswordLength = $script:EndpointConfig.Handover.MinimumPasswordLength
+$MaxPasswordAgeDays = $script:EndpointConfig.Handover.MaximumPasswordAgeDays
+$AppCatalog = $script:EndpointConfig.Handover.AppCatalog
+$DebloatRules = $script:EndpointConfig.Handover.DebloatRules
 
 # ============================================================================
 # STATE
 # ============================================================================
 $ErrorActionPreference = 'Continue'
-$script:Results = New-Object System.Collections.Generic.List[object]
-$script:ActionLog = New-Object System.Collections.Generic.List[string]
 $script:Creds = New-Object System.Collections.Generic.List[object]
 $script:InstallOk = New-Object System.Collections.Generic.List[string]
 $script:InstallFail = New-Object System.Collections.Generic.List[string]
@@ -145,6 +131,15 @@ $script:PendingUpdateCount = $null
 $script:Hw = $null
 $script:CustomerUserResolved = $null
 $script:LastReport = $null
+$script:RunContext = New-LipaRunContext -Metadata @{
+    Workflow = 'Handover'
+    CustomerName = $CustomerName
+    TicketNumber = $TicketNr
+    CustomerUser = $CustomerUser
+    ExpectedHostname = $ExpectedHostname
+    Profile = $PcType
+}
+$script:Results = $script:RunContext.Checks
 
 # ============================================================================
 # UI
@@ -164,10 +159,31 @@ $BoxWidth = 84
 
 function Say { param([string]$m, [string]$c = 'Gray') Write-Host $m -ForegroundColor $c }
 function Say-Ok { param([string]$m) Write-Host "  $($U.Ok) " -NoNewline -ForegroundColor Green; Write-Host $m }
-function Say-Warn { param([string]$m) Write-Host "  $($U.Warn) " -NoNewline -ForegroundColor Yellow; Write-Host $m -ForegroundColor Yellow }
-function Say-Bad { param([string]$m) Write-Host "  $($U.Bad) " -NoNewline -ForegroundColor Red; Write-Host $m -ForegroundColor Red }
+function Say-Warn {
+    param([string]$m)
+    if ($m -and $script:RunContext) {
+        Add-LipaWarning -Context $script:RunContext -Id "console-warning|$m" `
+            -Name 'Uitvoeringswaarschuwing' -Section 'Uitvoering' -Detail $m | Out-Null
+    }
+    Write-Host "  $($U.Warn) " -NoNewline -ForegroundColor Yellow
+    Write-Host $m -ForegroundColor Yellow
+}
+function Say-Bad {
+    param([string]$m)
+    if ($m -and $script:RunContext) {
+        Add-LipaCheck -Context $script:RunContext -Id "console-error|$m" `
+            -Section 'Uitvoering' -Name 'Uitvoeringsfout' -Status FAIL -Detail $m | Out-Null
+    }
+    Write-Host "  $($U.Bad) " -NoNewline -ForegroundColor Red
+    Write-Host $m -ForegroundColor Red
+}
 function Say-Info { param([string]$m) Write-Host "  $($U.Arrow) " -NoNewline -ForegroundColor Cyan; Write-Host $m -ForegroundColor Gray }
-function Log-Action { param([string]$m) $script:ActionLog.Add($m); Say-Ok $m }
+function Log-Action {
+    param([string]$m)
+    Add-LipaAction -Context $script:RunContext -Id "handover-action|$m" `
+        -Name $m -Status 'Succeeded' | Out-Null
+    Say-Ok $m
+}
 function Cut { param([string]$s, [int]$n) if ($s.Length -gt $n) { return $s.Substring(0, $n - 3) + '...' } return $s }
 function Pause-Menu { Write-Host ''; [void](Read-Host '  Enter = terug naar menu') }
 
@@ -230,7 +246,9 @@ function Add-Check {
         [ValidateSet('OK', 'WARN', 'FAIL', 'INFO')][string]$Status,
         [string]$Detail = '', [string]$Fix = ''
     )
-    $script:Results.Add([pscustomobject]@{ Section = $Section; Item = $Item; Status = $Status; Detail = [string]$Detail; Fix = $Fix })
+    Add-LipaCheck -Context $script:RunContext -Id "check|$Section|$Item" `
+        -Section $Section -Name $Item -Status $Status `
+        -Detail ([string]$Detail) -Fix $Fix | Out-Null
 }
 
 function Invoke-Safe {
@@ -354,8 +372,6 @@ function Sync-JobWithDetection {
 # ============================================================================
 # PREFLIGHT
 # ============================================================================
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) { Write-Host 'Dit script moet als Administrator draaien.' -ForegroundColor Red; exit 1 }
 $cs = Get-CimInstance Win32_ComputerSystem
 $bios = Get-CimInstance Win32_BIOS
 $os = Get-CimInstance Win32_OperatingSystem
@@ -375,13 +391,15 @@ function Set-FastStartupOff {
     else { Say-Ok 'Snel opstarten stond al UIT' }
 }
 function Set-TimeZoneBE {
-    if ((Get-TimeZone).Id -ne 'Romance Standard Time') { Set-TimeZone -Id 'Romance Standard Time'; Log-Action 'Tijdzone ingesteld op Brussel' }
-    else { Say-Ok 'Tijdzone al Brussel' }
+    $timeZoneId = $script:EndpointConfig.Deploy.TimeZoneId
+    if ((Get-TimeZone).Id -ne $timeZoneId) { Set-TimeZone -Id $timeZoneId; Log-Action "Tijdzone ingesteld op $timeZoneId" }
+    else { Say-Ok "Tijdzone al ingesteld op $timeZoneId" }
 }
 function Set-RegionBE {
     try {
-        if ((Get-WinHomeLocation).GeoId -ne 21) { Set-WinHomeLocation -GeoId 21; Log-Action 'Land/regio ingesteld op Belgie' }
-        else { Say-Ok 'Regio al Belgie' }
+        $regionId = $script:EndpointConfig.Deploy.RegionGeoId
+        if ((Get-WinHomeLocation).GeoId -ne $regionId) { Set-WinHomeLocation -GeoId $regionId; Log-Action 'Land/regio ingesteld volgens configuratie' }
+        else { Say-Ok 'Regio staat al volgens configuratie ingesteld' }
     }
     catch { Say-Warn "Regio: $($_.Exception.Message)" }
 }
@@ -411,8 +429,13 @@ function Disable-BuiltinAdmin {
     else { Say-Warn "Niet uitgeschakeld: er is nog geen werkende '$AdminUser' (lockout-risico)." }
 }
 function Set-PowerPlanForType {
-    $scheme = if ($PcType -eq 'Gaming') { 'SCHEME_MIN' } else { 'SCHEME_BALANCED' }
-    $label = if ($PcType -eq 'Gaming') { 'Hoge prestaties' } else { 'Gebalanceerd' }
+    $powerPlan = $script:EndpointConfig.Profiles[$PcType].DefaultPowerPlan
+    $scheme = switch ($powerPlan) {
+        'high' { 'SCHEME_MIN' }
+        'balanced' { 'SCHEME_BALANCED' }
+        default { throw "Onbekend energieprofiel '$powerPlan' voor pc-type '$PcType'." }
+    }
+    $label = if ($powerPlan -eq 'high') { 'Hoge prestaties' } else { 'Gebalanceerd' }
     & powercfg /setactive $scheme 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { Log-Action "Energieplan: $label" } else { Say-Warn "Energieplan '$label' niet beschikbaar - handmatig instellen." }
 }
@@ -428,7 +451,7 @@ function Action-Rename {
     $n = Read-Host "  Nieuwe naam (max $MaxHostnameLength tekens; Enter = '$sug'; x = niet wijzigen)"
     if ([string]::IsNullOrWhiteSpace($n)) { $n = $sug }
     if ($n -eq 'x') { return }
-    if ($n.Length -gt $MaxHostnameLength -or $n -notmatch '^(?!\d+$)[A-Za-z0-9-]+$') { Say-Warn "Ongeldige naam '$n' (max $MaxHostnameLength tekens; letters/cijfers/koppelteken)."; return }
+    if (-not (Test-LipaHostname -Name $n -MaxLength $MaxHostnameLength)) { Say-Warn "Ongeldige naam '$n' (max $MaxHostnameLength tekens; letters/cijfers/koppelteken; geen koppelteken vooraan of achteraan)."; return }
     if ($n -ieq $cur) { Say-Ok 'Naam is al correct.'; $script:Done['1'] = $true; return }
     try {
         Rename-Computer -NewName $n -Force -ErrorAction Stop
@@ -614,7 +637,7 @@ function Action-Debloat {
         }
         catch { Say-Bad "Mislukt: $($c.Name) - $($_.Exception.Message)" }
     }
-    if ($removed.Count) { $script:ActionLog.Add("Bloatware verwijderd ($($removed.Count)): $($removed -join ', ')"); $script:NeedReboot = $true }
+    if ($removed.Count) { Log-Action "Bloatware verwijderd ($($removed.Count)): $($removed -join ', ')"; $script:NeedReboot = $true }
     $script:Done['7'] = $true
 }
 
@@ -736,12 +759,12 @@ function Update-SplashtopDownload {
     if ($job.State -eq 'Completed' -and $result.Count -gt 0 -and $result[-1].Success) {
         Say-Ok $result[-1].Message
         $script:InstallOk.Add('Splashtop SOS (Lipa)')
-        $script:ActionLog.Add('Splashtop SOS (Lipa) beschikbaar')
+        Log-Action 'Splashtop SOS (Lipa) beschikbaar'
     }
     else {
         $message = if ($result.Count -gt 0) { $result[-1].Message } else { $job.ChildJobs[0].JobStateInfo.Reason.Message }
         if (-not $message) { $message = 'Download niet voltooid.' }
-        Say-Warn "Splashtop-download niet afgerond: $message"
+        Say-Bad "Splashtop-download niet afgerond: $message"
         $script:InstallFail.Add('Splashtop SOS (Lipa)')
     }
     Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
@@ -809,9 +832,9 @@ function Action-Software {
         $method = Install-App $app
         if ($method -eq 'pending') { continue }
         if ($method) { Say-Ok "Geinstalleerd via $method"; $newly.Add($app.Name); $script:InstallOk.Add($app.Name) }
-        else { Say-Bad 'Installatie MISLUKT - handmatig doen.'; $script:InstallFail.Add($app.Name) }
+        else { Say-Bad "$($app.Name): installatie mislukt - handmatig uitvoeren."; $script:InstallFail.Add($app.Name) }
     }
-    if ($newly.Count) { $script:ActionLog.Add("Software geinstalleerd: $($newly -join ', ')") }
+    if ($newly.Count) { Log-Action "Software geinstalleerd: $($newly -join ', ')" }
     $script:Done['8'] = $true
 }
 
@@ -854,7 +877,7 @@ function Action-Updates {
     if ($updates.Count -eq 0) {
         Say-Ok 'Geen updates meer beschikbaar.'
         $script:PendingUpdateCount = 0; $script:Done['9'] = $true
-        if (-not ($script:ActionLog -contains 'Alle Windows-updates en drivers geinstalleerd')) { $script:ActionLog.Add('Alle Windows-updates en drivers geinstalleerd') }
+        if (-not ($script:RunContext.Actions.Name -contains 'Alle Windows-updates en drivers geinstalleerd')) { Log-Action 'Alle Windows-updates en drivers geinstalleerd' }
         return
     }
     Say-Info "$($updates.Count) update(s) gevonden:"
@@ -915,7 +938,17 @@ function Action-HwTest {
 # MENU-ACTIE 11 - CONTROLE
 # ============================================================================
 function Invoke-Verification {
-    $script:Results.Clear()
+    for ($index = $script:RunContext.Checks.Count - 1; $index -ge 0; $index--) {
+        if ($script:RunContext.Checks[$index].Id -like 'check|*') {
+            $script:RunContext.Checks.RemoveAt($index)
+        }
+    }
+    for ($index = $script:RunContext.Results.Count - 1; $index -ge 0; $index--) {
+        if ($script:RunContext.Results[$index].Kind -eq 'Check' -and
+            $script:RunContext.Results[$index].Id -like 'check|*') {
+            $script:RunContext.Results.RemoveAt($index)
+        }
+    }
     Update-SplashtopDownload
     $cutoff = (Get-Date).AddDays(-$Days)
     $cs = Get-CimInstance Win32_ComputerSystem
@@ -936,7 +969,7 @@ function Invoke-Verification {
         if ($script:TicketInfo.SN -and $script:TicketInfo.SN -ne $bios.SerialNumber) { Add-Check 'Toestel' 'Serienummer komt NIET overeen met ticket' 'FAIL' "Ticket: $($script:TicketInfo.SN) | Toestel: $($bios.SerialNumber) - verkeerd toestel?" }
         elseif ($script:TicketInfo.SN) { Add-Check 'Toestel' 'Serienummer komt overeen met ticket' 'OK' $bios.SerialNumber }
         if ($script:TicketInfo.PN -and $script:TicketInfo.PN -ne $cs.SystemSKUNumber) { Add-Check 'Toestel' 'Productnummer wijkt af van ticket' 'WARN' "Ticket: $($script:TicketInfo.PN) | Toestel: $($cs.SystemSKUNumber)" }
-        $ram = [math]::Round($cs.TotalPhysicalMemory / 1GB); $min = if ($PcType -eq 'Gaming') { 16 } else { 8 }
+        $ram = [math]::Round($cs.TotalPhysicalMemory / 1GB); $min = $script:EndpointConfig.Profiles[$PcType].MinMemoryGB
         Add-Check 'Toestel' 'Geheugen (RAM)' $(if ($ram -ge $min) { 'OK' } else { 'WARN' }) "$ram GB (verwacht minstens $min GB)"
         if ($effName.Length -gt $MaxHostnameLength) { Add-Check 'Toestel' 'Hostname' 'FAIL' "$effName ($($effName.Length) tekens, max $MaxHostnameLength)" -Fix 'Hostname' }
         elseif ($ExpectedHostname -and $effName -ne $ExpectedHostname) { Add-Check 'Toestel' 'Hostname' 'FAIL' "Is '$effName', verwacht '$ExpectedHostname'" -Fix 'Hostname' }
@@ -953,10 +986,11 @@ function Invoke-Verification {
         Add-Check 'Windows' 'Activatie' $(if ($lic) { 'OK' } else { 'FAIL' }) $(if ($lic) { 'Geactiveerd' } else { 'NIET geactiveerd' })
         $ui = (Get-UICulture).Name
         Add-Check 'Windows' 'Weergavetaal' $(if ($ui -like 'nl-*') { 'OK' } else { 'WARN' }) $ui
-        try { $g = Get-WinHomeLocation; Add-Check 'Windows' 'Land / regio' $(if ($g.GeoId -eq 21) { 'OK' } else { 'WARN' }) $g.HomeLocation -Fix $(if ($g.GeoId -ne 21) { 'Region' } else { '' }) } catch { }
+        try { $g = Get-WinHomeLocation; $regionId = $script:EndpointConfig.Deploy.RegionGeoId; Add-Check 'Windows' 'Land / regio' $(if ($g.GeoId -eq $regionId) { 'OK' } else { 'WARN' }) $g.HomeLocation -Fix $(if ($g.GeoId -ne $regionId) { 'Region' } else { '' }) } catch { }
         Add-Check 'Windows' 'Toetsenbord (visueel testen)' 'INFO' ((Get-WinUserLanguageList | ForEach-Object { "$($_.LanguageTag): $($_.InputMethodTips -join ', ')" }) -join '; ')
         $tz = Get-TimeZone
-        Add-Check 'Windows' 'Tijdzone' $(if ($tz.Id -eq 'Romance Standard Time') { 'OK' } else { 'WARN' }) "$($tz.Id) - $($tz.DisplayName)" -Fix $(if ($tz.Id -ne 'Romance Standard Time') { 'TimeZone' } else { '' })
+        $timeZoneId = $script:EndpointConfig.Deploy.TimeZoneId
+        Add-Check 'Windows' 'Tijdzone' $(if ($tz.Id -eq $timeZoneId) { 'OK' } else { 'WARN' }) "$($tz.Id) - $($tz.DisplayName)" -Fix $(if ($tz.Id -ne $timeZoneId) { 'TimeZone' } else { '' })
         $w32 = Get-Service w32time -ErrorAction SilentlyContinue
         if ($w32) { Add-Check 'Windows' 'Tijdsynchronisatie-service' $(if ($w32.Status -eq 'Running') { 'OK' } else { 'WARN' }) "$($w32.Status) | nu: $(Get-Date -Format 'dd/MM/yyyy HH:mm')" -Fix $(if ($w32.Status -ne 'Running') { 'TimeSync' } else { '' }) }
     }
@@ -1284,6 +1318,11 @@ function Action-Job {
 # ============================================================================
 function New-TicketText {
     Sync-JobWithDetection
+    $script:RunContext.Metadata.CustomerName = $CustomerName
+    $script:RunContext.Metadata.TicketNumber = $TicketNr
+    $script:RunContext.Metadata.CustomerUser = $CustomerUser
+    $script:RunContext.Metadata.Profile = $PcType
+    $model = Get-LipaReportModel -Context $script:RunContext
     $hw = Get-HardwareInventory
     $cs = Get-CimInstance Win32_ComputerSystem
     $bios = Get-CimInstance Win32_BIOS
@@ -1328,9 +1367,10 @@ function New-TicketText {
     $L.Add('')
 
     # --- Uitgevoerde handelingen (enkel wat echt gebeurd is)
-    $acts = @($script:ActionLog | Select-Object -Unique)
-    $upd = $script:Results | Where-Object { $_.Item -eq 'Openstaande updates' -and $_.Status -eq 'OK' }
-    if ($upd -and -not ($acts -contains 'Alle Windows-updates en drivers geinstalleerd')) { $acts += 'Alle Windows-updates en drivers geinstalleerd' }
+    $acts = @($model.Actions |
+        Where-Object { $_.Visibility -in @('Customer', 'Both') } |
+        Where-Object { $_.Name -notmatch 'account|wachtwoord|BitLocker|TPM|Datto|Trend|domein|Entra|Snel opstarten|herstart|taal|toetsenbord|VPN|audit|bloatware|beleid' } |
+        Select-Object -ExpandProperty Name -Unique)
     if ($acts.Count) { $L.Add('Uitgevoerde handelingen:'); foreach ($a in $acts) { $L.Add("- $a") }; $L.Add('') }
 
     # --- Hardware (enkel gedetecteerd + getest)
@@ -1341,8 +1381,17 @@ function New-TicketText {
     if ($okTests.Count -or $badTests.Count) { $L.Add('') }
 
     # --- Aandachtspunten (enkel WARN/FAIL)
-    $issues = @($script:Results | Where-Object { $_.Status -in 'WARN', 'FAIL' } | ForEach-Object { "[$($_.Status)] $($_.Item)" } | Select-Object -Unique)
-    foreach ($f in $script:InstallFail) { $issues += "[FAIL] Niet geinstalleerd: $f" }
+    $issues = @($model.Results |
+        Where-Object { $_.Status -in 'WARN', 'FAIL' } |
+        ForEach-Object {
+            $description = if ($_.Kind -eq 'Warning' -or $_.Name -eq 'Uitvoeringsfout') {
+                $_.Detail
+            }
+            else {
+                $_.Name
+            }
+            "[$($_.Status)] $description"
+        } | Select-Object -Unique)
     if ($issues.Count) { $L.Add('Openstaande aandachtspunten:'); foreach ($i in $issues) { $L.Add("- $i") }; $L.Add('') }
 
     # --- Voorwaardelijke blokken
@@ -1394,49 +1443,21 @@ function New-TicketText {
 function Write-Reports {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmm'
     $effName = if ($script:PendingName) { $script:PendingName } else { $env:COMPUTERNAME }
-    $base = Join-Path $OutDir "Handover_${effName}_$stamp"
-    $cs = Get-CimInstance Win32_ComputerSystem
-    $bios = Get-CimInstance Win32_BIOS
-    $cnt = @{ OK = 0; WARN = 0; FAIL = 0; INFO = 0 }
-    foreach ($r in $script:Results) { $cnt[$r.Status]++ }
-    $verdict = if ($cnt.FAIL) { 'NIET KLAAR - FAIL-punten oplossen' } elseif ($cnt.WARN) { 'KLAAR MET OPMERKINGEN' } else { 'AUTOMATISCH OK' }
-
-    # Ticket
     $ticketPath = Join-Path $OutDir "Ticket_${effName}_$stamp.txt"
     $ticket = New-TicketText
     $ticket | Out-File -FilePath $ticketPath -Encoding UTF8
 
-    # Detailrapport (txt)
-    $sym = @{ OK = '[ OK ]'; WARN = '[WARN]'; FAIL = '[FAIL]'; INFO = '[INFO]' }
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine("OVERDRACHTSCONTROLE - $effName"); [void]$sb.AppendLine("Ticket: $TicketNr | Klant: $CustomerName | Type: $PcType | $(Get-Date -Format 'dd/MM/yyyy HH:mm') door $env:USERNAME")
-    [void]$sb.AppendLine("PN/SN: $($cs.SystemSKUNumber) / $($bios.SerialNumber)")
-    [void]$sb.AppendLine("Resultaat: $verdict ($($cnt.OK) OK | $($cnt.WARN) WARN | $($cnt.FAIL) FAIL)"); [void]$sb.AppendLine('')
-    foreach ($grp in ($script:Results | Group-Object Section -NoElement | ForEach-Object { $_.Name })) {
-        [void]$sb.AppendLine("--- $grp ---")
-        foreach ($r in ($script:Results | Where-Object Section -eq $grp)) {
-            [void]$sb.AppendLine("$($sym[$r.Status]) $($r.Item)")
-            foreach ($line in ($r.Detail -split "`r?`n")) { if ($line.Trim()) { [void]$sb.AppendLine("        $line") } }
-        }
-        [void]$sb.AppendLine('')
+    $model = Get-LipaReportModel -Context $script:RunContext
+    $files = Write-LipaReportFiles -Model $model -OutputDirectory $OutDir `
+        -Name "Handover_$effName"
+    $script:LastReport = @{
+        Ticket = $ticketPath
+        Txt = $files.Txt
+        Html = $files.Html
+        Json = $files.Json
+        Text = $ticket
+        Model = $model
     }
-    $txtPath = "$base.txt"; $sb.ToString() | Out-File -FilePath $txtPath -Encoding UTF8
-
-    # Detailrapport (html)
-    $he = { param($s) [System.Net.WebUtility]::HtmlEncode([string]$s) }
-    $h = New-Object System.Text.StringBuilder
-    [void]$h.AppendLine('<!DOCTYPE html><html><head><meta charset="utf-8"><title>Overdrachtscontrole</title><style>:root{--bg:#fff;--fg:#1d2733;--card:#f5f7fa;--bd:#d8dee6;--ok:#dff3e4;--warn:#fff1c9;--fail:#f9d6d9;--info:#eef2f7}@media(prefers-color-scheme:dark){:root{--bg:#14181d;--fg:#e6ebf1;--card:#1c222a;--bd:#2c3540;--ok:#1f3a29;--warn:#43381a;--fail:#4a2226;--info:#222a34}}body{font-family:Segoe UI,Arial,sans-serif;margin:24px;background:var(--bg);color:var(--fg)}h1{margin:0 0 4px}.sub{color:#7b8794;margin-bottom:16px}.pills span{display:inline-block;padding:6px 14px;border-radius:20px;margin-right:8px;font-weight:600}table{border-collapse:collapse;width:100%;margin:8px 0 22px}td,th{border:1px solid var(--bd);padding:6px 9px;vertical-align:top;font-size:13px}th{background:var(--card);text-align:left}pre{margin:0;font-family:Consolas,monospace;white-space:pre-wrap}tr.OK{background:var(--ok)}tr.WARN{background:var(--warn)}tr.FAIL{background:var(--fail)}tr.INFO{background:var(--info)}</style></head><body>')
-    [void]$h.AppendLine("<h1>$(& $he $effName)</h1><div class='sub'>Ticket $(& $he $TicketNr) &middot; $(& $he $CustomerName) &middot; $PcType &middot; PN/SN $(& $he $cs.SystemSKUNumber) / $(& $he $bios.SerialNumber) &middot; $(Get-Date -Format 'dd/MM/yyyy HH:mm')</div>")
-    [void]$h.AppendLine("<div class='pills'><span style='background:var(--ok)'>$($cnt.OK) OK</span><span style='background:var(--warn)'>$($cnt.WARN) WARN</span><span style='background:var(--fail)'>$($cnt.FAIL) FAIL</span><strong>$(& $he $verdict)</strong></div>")
-    foreach ($grp in ($script:Results | Group-Object Section -NoElement | ForEach-Object { $_.Name })) {
-        [void]$h.AppendLine("<h2>$(& $he $grp)</h2><table><tr><th style='width:70px'>Status</th><th style='width:32%'>Controle</th><th>Details</th></tr>")
-        foreach ($r in ($script:Results | Where-Object Section -eq $grp)) { [void]$h.AppendLine("<tr class='$($r.Status)'><td><b>$($r.Status)</b></td><td>$(& $he $r.Item)</td><td><pre>$(& $he $r.Detail)</pre></td></tr>") }
-        [void]$h.AppendLine('</table>')
-    }
-    [void]$h.AppendLine('</body></html>')
-    $htmlPath = "$base.html"; $h.ToString() | Out-File -FilePath $htmlPath -Encoding UTF8
-
-    $script:LastReport = @{ Ticket = $ticketPath; Txt = $txtPath; Html = $htmlPath; Text = $ticket }
 }
 
 function Action-Report {
@@ -1444,6 +1465,9 @@ function Action-Report {
     if ($script:Results.Count -eq 0) { Say-Info 'Eerst controle uitvoeren...'; Invoke-Verification }
     Write-Reports
     $r = $script:LastReport
+    $model = $r.Model
+    Say-Info ("Rapportresultaat: {0} | {1} OK, {2} waarschuwingen, {3} fouten" -f `
+        $model.Outcome, $model.Counts.OK, $model.Warnings.Count, $model.Counts.FAIL)
     Write-Box 'Bestanden' @(
         @(@{ T = 'Ticket-tekst  '; C = 'White' }, @{ T = (Cut $r.Ticket 66); C = 'Cyan' }),
         @(@{ T = 'Controle txt  '; C = 'White' }, @{ T = (Cut $r.Txt 66); C = 'Cyan' }),
@@ -1483,7 +1507,7 @@ function Get-Pills {
     $p.Add(@{ T = "$d $AdminUser $(if ($ca -and $ca.Enabled) { 'OK' } else { 'ontbreekt' })"; C = $(if ($ca -and $ca.Enabled) { 'Green' } else { 'Red' }) })
     $cn = if ($script:CustomerUserResolved) { $script:CustomerUserResolved } else { $CustomerUser }
     if ($cn) { $cu = Get-LocalUser -Name $cn -ErrorAction SilentlyContinue; $p.Add(@{ T = "$d $cn $(if ($cu) { 'OK' } else { 'ontbreekt' })"; C = $(if ($cu) { 'Green' } else { 'Yellow' }) }) }
-    $tzOk = (Get-TimeZone).Id -eq 'Romance Standard Time'
+    $tzOk = (Get-TimeZone).Id -eq $script:EndpointConfig.Deploy.TimeZoneId
     $p.Add(@{ T = "$d Tijdzone $(if ($tzOk) { 'BE' } else { 'fout' })"; C = $(if ($tzOk) { 'Green' } else { 'Yellow' }) })
     $p.Add(@{ T = "$d Debloat $(if ($script:Done['7']) { 'gedaan' } else { '-' })"; C = $(if ($script:Done['7']) { 'Green' } else { 'DarkGray' }) })
     $p.Add(@{ T = "$d Software $(if ($script:Done['8']) { 'gedaan' } else { '-' })"; C = $(if ($script:Done['8']) { 'Green' } else { 'DarkGray' }) })
@@ -1594,6 +1618,13 @@ function Show-ExitSummary {
 if (-not $PcType) {
     $c = Ask-Choice 'Type pc?' @('Werk-pc', 'Gaming-pc') 1
     $PcType = if ($c -eq 2) { 'Gaming' } else { 'Werk' }
+}
+if ($PcType -notin @('Gaming', 'Werk')) {
+    throw "Ongeldig pc-type '$PcType'. Kies 'Werk' of 'Gaming'."
+}
+$script:RunContext.Metadata.Profile = $PcType
+if (-not $PSBoundParameters.ContainsKey('MaxHostnameLength')) {
+    $MaxHostnameLength = $script:EndpointConfig.Profiles[$PcType].MaxHostnameLength
 }
 if ($FromClipboard) { Import-TicketFromClipboard; $script:Done['P'] = $true }
 if ($VerifyOnly) { $Run = @('11', '12') }

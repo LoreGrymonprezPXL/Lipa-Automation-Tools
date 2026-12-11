@@ -22,7 +22,12 @@ and integrations are added.
 ├── checks/
 │   ├── Lipa-Deploy.ps1
 │   ├── Lipa-Handover-Check.ps1
-│   └── empty.txt
+│   ├── empty.txt
+│   └── endpoint/
+│       ├── Bootstrap.ps1
+│       ├── Lipa.Endpoint.Data.psd1
+│       ├── Lipa.Endpoint.psm1
+│       └── tests/
 ├── cloud-services/
 │   └── AvepointAccount.ps1
 ├── endpoint-management/
@@ -95,10 +100,10 @@ irm "https://raw.githubusercontent.com/LoreGrymonprezPXL/Lipa-Automation-Tools/r
 
 [`checks/Lipa-Handover-Check.ps1`](checks/Lipa-Handover-Check.ps1) provides an
 administrator menu for preparing, validating, and documenting new Windows
-devices. It can run individual actions or the complete workflow.
+devices. It requests UAC elevation when needed and can run individual actions
+or the complete workflow.
 
-Run it from an elevated PowerShell session and review the requested actions
-before selecting the full workflow.
+Review the requested actions before selecting the full workflow.
 
 ### Datto macOS management
 
@@ -248,9 +253,23 @@ sudo pgrep -af "softwareupdate|startosinstall"
 
 [`checks/Lipa-Deploy.ps1`](checks/Lipa-Deploy.ps1) interactively prepares a Windows target device, optionally installs selected software, performs an inventory, and generates customer and internal ticket notes. It is intended for a technician at the device, not for unattended deployment.
 
+The two entrypoints share the runtime in
+[`checks/endpoint/`](checks/endpoint/), while
+[`Lipa.Endpoint.Data.psd1`](checks/endpoint/Lipa.Endpoint.Data.psd1) holds the
+profiles, software catalogues and baseline settings. The scripts use one
+run-context for action and check results, and generate consistent TXT, HTML
+and JSON reports alongside the existing Autotask ticket text. The runtime
+files must be present on `main` for the remote `irm | iex` bootstrap to work.
+The same scripts and core tests support Windows PowerShell 5.1 and PowerShell
+7:
+
+```powershell
+.\checks\endpoint\tests\Lipa.Endpoint.Tests.ps1
+```
+
 ### Start on the target device
 
-**Run as:** Sign in as `Clientadmin` and open **64-bit Windows PowerShell 5.1** or **PowerShell 7** with **Run as administrator**.
+**Run as:** Sign in as `Clientadmin` and open **64-bit Windows PowerShell 5.1** or **PowerShell 7**. The script requests UAC elevation when needed.
 
 **Launch:** Run this command to download and start the current approved version from `main`:
 
@@ -332,3 +351,7 @@ Verify the end-user desktop, Microsoft 365 sign-in and required applications bef
 ### Ticket notes and passwords
 
 Both ticket blocks are saved to `C:\Temp\Lipa-Ticket-Output.txt`. The internal technical note contains local account passwords. Store them in Keeper, keep them out of the customer-facing note, then delete the output file and clear the clipboard if the blocks were copied. The script offers to remove its output file at the end; confirm cleanup after storing the passwords.
+
+Separate endpoint TXT, HTML and JSON reports are also written to `C:\Temp`.
+These reports contain the shared action/check summary and inventory metadata,
+not the account passwords from the internal ticket block.

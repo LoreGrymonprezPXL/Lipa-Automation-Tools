@@ -26,6 +26,33 @@ $script:OriginalScriptText = if (-not $PSCommandPath) {
 else {
     $null
 }
+$bootstrapDirectory = Join-Path $env:TEMP 'LipaEndpointBootstrap'
+New-Item -Path $bootstrapDirectory -ItemType Directory -Force -ErrorAction Stop | Out-Null
+$bootstrapPath = if ($PSScriptRoot) {
+    Join-Path (Join-Path $PSScriptRoot 'endpoint') 'Bootstrap.ps1'
+}
+else {
+    Join-Path $bootstrapDirectory 'Bootstrap.ps1'
+}
+if (-not $PSScriptRoot) {
+    $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
+    try {
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        }
+        Invoke-WebRequest `
+            -Uri 'https://raw.githubusercontent.com/LoreGrymonprezPXL/Lipa-Automation-Tools/refs/heads/main/checks/endpoint/Bootstrap.ps1' `
+            -OutFile $bootstrapPath -UseBasicParsing -ErrorAction Stop
+    }
+    finally {
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
+        }
+    }
+    Unblock-File -LiteralPath $bootstrapPath -ErrorAction SilentlyContinue
+}
+. $bootstrapPath
+$script:EndpointConfig = Import-LipaEndpointRuntime -ApplicationRoot $PSScriptRoot
 $script:StartupParameters = @{}
 foreach ($parameterName in $PSBoundParameters.Keys) {
     $parameterValue = $PSBoundParameters[$parameterName]
@@ -36,8 +63,14 @@ foreach ($parameterName in $PSBoundParameters.Keys) {
 }
 $script:ModulesWereProvided = $PSBoundParameters.ContainsKey('SoftwareModules')
 $script:RequestedModules = $SoftwareModules
-$script:Actions = New-Object 'System.Collections.Generic.List[object]'
-$script:Warnings = New-Object 'System.Collections.Generic.List[string]'
+$script:RunContext = New-LipaRunContext -Metadata @{
+    Workflow = 'Deploy'
+    CustomerName = $CustomerName
+    TicketNumber = $TicketNumber
+    ComputerName = $ComputerName
+}
+$script:Actions = $script:RunContext.Actions
+$script:Warnings = $script:RunContext.Warnings
 $script:Credentials = New-Object 'System.Collections.Generic.List[object]'
 $script:SelectedModules = @()
 $script:CustomerName = $CustomerName
@@ -51,11 +84,22 @@ $script:NeedReboot = $false
 $script:UpdateNote = ''
 $script:FormFactor = 'Onbekend'
 $script:Edition = 'Onbekend'
-$script:HelpdeskUrl = 'https://www.lipa.be' # Pas aan als Lipa een ander helpdeskadres gebruikt.
-$script:OutputFile = 'C:\Temp\Lipa-Ticket-Output.txt'
+$script:HelpdeskUrl = $script:EndpointConfig.Deploy.HelpdeskUrl
+$script:OutputFile = $script:EndpointConfig.Deploy.TicketOutputPath
 
 function Write-Status {
     param([string]$Message, [string]$Level = 'INFO')
+
+    if ($script:RunContext -and $Message) {
+        if ($Level -eq 'WARN') {
+            Add-LipaWarning -Context $script:RunContext -Id "deploy-console-warning|$Message" `
+                -Name 'Uitvoeringswaarschuwing' -Section 'Uitvoering' -Detail $Message | Out-Null
+        }
+        elseif ($Level -eq 'FAIL') {
+            Add-LipaCheck -Context $script:RunContext -Id "deploy-console-error|$Message" `
+                -Section 'Uitvoering' -Name 'Uitvoeringsfout' -Status FAIL -Detail $Message | Out-Null
+        }
+    }
 
     $colour = switch ($Level) {
         'OK'   { 'Green' }
@@ -69,17 +113,17 @@ function Write-Status {
 function Add-Action {
     param([string]$Title, [string[]]$Details)
 
-    $script:Actions.Add([pscustomobject]@{
-        Title   = $Title
-        Details = @($Details | Where-Object { $_ })
-    })
+    $detailLines = @($Details | Where-Object { $_ })
+    $detailText = $detailLines -join "`r`n"
+    $id = 'deploy-action|{0}|{1}' -f $Title, $detailText
+    Add-LipaAction -Context $script:RunContext -Id $id -Name $Title `
+        -Detail $detailText | Out-Null
 }
 
 function Add-Warning {
     param([string]$Message)
 
     if ($Message) {
-        $script:Warnings.Add($Message)
         Write-Status $Message 'WARN'
     }
 }
@@ -88,7 +132,14 @@ function Invoke-DeployStep {
     param([string]$Name, [scriptblock]$Operation)
 
     try {
-        $result = & $Operation
+        $step = Invoke-LipaStep -Context $script:RunContext `
+            -Id "deploy-step|$Name" -Name $Name `
+            -Operation $Operation -Quiet
+        if ($step.Status -eq 'Skipped') {
+            Write-Status "$Name al uitgevoerd in deze sessie; overgeslagen." 'INFO'
+            return $true
+        }
+        $result = $step.Output
         if ($result) {
             Write-Status $Name 'OK'
         }
@@ -204,46 +255,13 @@ function Get-AccountPassword {
 }
 
 function Test-Administrator {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    return $principal.IsInRole(
-        [Security.Principal.WindowsBuiltInRole]::Administrator
-    )
+    return Test-LipaAdministrator
 }
 
 function Start-ElevatedCopy {
-    $parameterXml = [Management.Automation.PSSerializer]::Serialize($script:StartupParameters)
-    $parameterBase64 = [Convert]::ToBase64String(
-        [Text.Encoding]::Unicode.GetBytes($parameterXml)
-    )
-    $invokeParameters = '$p=[Management.Automation.PSSerializer]::Deserialize([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(''' +
-        $parameterBase64 + '''))); '
-
-    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-        $source = $invokeParameters + "& '" + $PSCommandPath.Replace("'", "''") + "' @p"
-    }
-    else {
-        $scriptText = $script:OriginalScriptText
-        if ([string]::IsNullOrWhiteSpace($scriptText)) {
-            throw 'Elevation via irm | iex kon niet gestart worden. Start PowerShell als administrator en voer het opnieuw uit.'
-        }
-        $sourceBytes = [Text.Encoding]::UTF8.GetBytes($scriptText)
-        $sourceBase64 = [Convert]::ToBase64String($sourceBytes)
-        $source = $invokeParameters +
-            '$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' +
-            $sourceBase64 + ''')); $b=[scriptblock]::Create($s); & $b @p'
-    }
-
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
-    $hostPath = (Get-Process -Id $PID).Path
-    if (-not $hostPath) {
-        $hostPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    }
-
-    Start-Process -FilePath $hostPath -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded
-    ) -Verb RunAs
-    return $true
+    return Start-LipaElevatedProcess -ScriptPath $PSCommandPath `
+        -ScriptText $script:OriginalScriptText `
+        -Parameters $script:StartupParameters
 }
 
 function Get-DeviceProfile {
@@ -323,9 +341,9 @@ function Read-Intake {
         else {
             $suggestedName = $nameDefault
             while ($true) {
-                $candidate = Read-Default 'Gewenste toestelnaam (max. 15 tekens)' $suggestedName
-                if ($candidate.Length -le 15 -and
-                    $candidate -match '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$') {
+                $candidate = Read-Default "Gewenste toestelnaam (max. $($script:EndpointConfig.Profiles.Werk.MaxHostnameLength) tekens)" $suggestedName
+                if (Test-LipaHostname -Name $candidate `
+                        -MaxLength $script:EndpointConfig.Profiles.Werk.MaxHostnameLength) {
                     $script:ComputerName = $candidate.ToUpperInvariant()
                     break
                 }
@@ -335,8 +353,8 @@ function Read-Intake {
     }
     else {
         $script:ComputerName = $script:ComputerName.Trim().ToUpperInvariant()
-        if ($script:ComputerName.Length -gt 15 -or
-            $script:ComputerName -notmatch '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$') {
+        if (-not (Test-LipaHostname -Name $script:ComputerName `
+                    -MaxLength $script:EndpointConfig.Profiles.Werk.MaxHostnameLength)) {
             throw 'Ongeldige toestelnaam. Gebruik 1-15 letters, cijfers of koppeltekens; geen koppelteken vooraan of achteraan.'
         }
     }
@@ -390,7 +408,9 @@ function Read-Intake {
 
     while ($true) {
         $selection = (Read-Host 'Kies nummers gescheiden door komma, bv. 1,2,5 (standaard 1,2)').Trim()
-        if (-not $selection) { $selection = '1,2' }
+        if (-not $selection) {
+            $selection = $script:EndpointConfig.Deploy.DefaultModules -join ','
+        }
 
         $items = @($selection -split '[,\s]+' | Where-Object { $_ })
         if (@($items | Where-Object { $_ -notmatch '^[1-6]$' }).Count -gt 0) {
@@ -503,8 +523,16 @@ function Set-PasswordPolicy {
                 throw 'secedit-config bevat geen PasswordComplexity-instelling.'
             }
 
-            $content = [regex]::Replace($content, '(?m)^MinimumPasswordLength\s*=.*$', 'MinimumPasswordLength = 10')
-            $content = [regex]::Replace($content, '(?m)^PasswordComplexity\s*=.*$', 'PasswordComplexity = 1')
+            $content = [regex]::Replace(
+                $content,
+                '(?m)^MinimumPasswordLength\s*=.*$',
+                "MinimumPasswordLength = $($script:EndpointConfig.Security.MinimumPasswordLength)"
+            )
+            $content = [regex]::Replace(
+                $content,
+                '(?m)^PasswordComplexity\s*=.*$',
+                "PasswordComplexity = $($script:EndpointConfig.Security.MinimumPasswordComplexity)"
+            )
             Set-Content -LiteralPath $config -Value $content -Encoding Unicode
 
             & secedit.exe /configure /db $database /cfg $config /areas SECURITYPOLICY | Out-Null
@@ -513,7 +541,7 @@ function Set-PasswordPolicy {
             }
 
             Add-Action 'Lokaal wachtwoordbeleid ingesteld' @(
-                'Minimumlengte 10 tekens en complexiteit ingeschakeld via lokaal beveiligingsbeleid.'
+                "Minimumlengte $($script:EndpointConfig.Security.MinimumPasswordLength) tekens en complexiteit ingeschakeld via lokaal beveiligingsbeleid."
             )
         }
         finally {
@@ -521,12 +549,12 @@ function Set-PasswordPolicy {
         }
     }
     else {
-        & net.exe accounts /minpwlen:10 | Out-Null
+        & net.exe accounts "/minpwlen:$($script:EndpointConfig.Security.MinimumPasswordLength)" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "net accounts gaf exitcode $LASTEXITCODE."
         }
         Add-Action 'Lokaal wachtwoordbeleid ingesteld' @(
-            'Minimumlengte 10 tekens via net accounts; Windows Home dwingt geen complexiteit af.'
+            "Minimumlengte $($script:EndpointConfig.Security.MinimumPasswordLength) tekens via net accounts; Windows Home dwingt geen complexiteit af."
         )
     }
 
@@ -566,7 +594,7 @@ function Set-SystemBaseline {
     } | Out-Null
 
     Invoke-DeployStep 'Tijd en tijdzone synchroniseren' {
-        Set-TimeZone -Id 'Romance Standard Time' -ErrorAction Stop
+        Set-TimeZone -Id $script:EndpointConfig.Deploy.TimeZoneId -ErrorAction Stop
         Set-Service -Name w32time -StartupType Automatic -ErrorAction Stop
         Start-Service -Name w32time -ErrorAction Stop
         & w32tm.exe /resync | Out-Null
@@ -574,7 +602,7 @@ function Set-SystemBaseline {
             throw "w32tm /resync gaf exitcode $LASTEXITCODE."
         }
         Add-Action 'Tijd en tijdzone ingesteld' @(
-            'Tijdzone Brussel; Windows-tijdsynchronisatie uitgevoerd.'
+            "Tijdzone $($script:EndpointConfig.Deploy.TimeZoneId); Windows-tijdsynchronisatie uitgevoerd."
         )
         return $true
     } | Out-Null
@@ -650,11 +678,7 @@ function Install-WingetPackage {
 }
 
 function Install-BasicSoftware {
-    $packages = @(
-        @{ Id = 'Google.Chrome'; Name = 'Google Chrome' },
-        @{ Id = 'Mozilla.Firefox'; Name = 'Mozilla Firefox' },
-        @{ Id = 'Adobe.Acrobat.Reader.64-bit'; Name = 'Adobe Acrobat Reader DC' }
-    )
+    $packages = $script:EndpointConfig.Deploy.BasicPackages
 
     foreach ($package in $packages) {
         Invoke-DeployStep "$($package.Name) installeren" {
@@ -662,11 +686,7 @@ function Install-BasicSoftware {
         } | Out-Null
     }
 
-    $optional = @(
-        @{ Id = 'Foxit.FoxitReader'; Name = 'Foxit Reader' },
-        @{ Id = '7zip.7zip'; Name = '7-Zip' },
-        @{ Id = 'VideoLAN.VLC'; Name = 'VLC' }
-    )
+    $optional = $script:EndpointConfig.Deploy.OptionalPackages
     foreach ($package in $optional) {
         if (Read-YesNo "$($package.Name) ook installeren?" $false) {
             Invoke-DeployStep "$($package.Name) installeren" {
@@ -691,7 +711,7 @@ function Install-Office365 {
             }
 
             Invoke-WebRequest `
-                -Uri 'https://officecdn.microsoft.com/pr/wsus/setup.exe' `
+                -Uri $script:EndpointConfig.Deploy.Office.DownloadUrl `
                 -OutFile $setup -UseBasicParsing -ErrorAction Stop
 
             if (-not (Test-Path $setup) -or (Get-Item $setup).Length -lt 100KB) {
@@ -703,17 +723,17 @@ function Install-Office365 {
                 throw "Handtekening van Office Setup is niet geldig: $($signature.Status)."
             }
 
-            $xml = @'
+            $xml = @"
 <Configuration>
-  <Add OfficeClientEdition="64" Channel="Current">
-    <Product ID="O365BusinessRetail">
-      <Language ID="nl-nl" />
+  <Add OfficeClientEdition="$($script:EndpointConfig.Deploy.Office.Architecture)" Channel="$($script:EndpointConfig.Deploy.Office.Channel)">
+    <Product ID="$($script:EndpointConfig.Deploy.Office.ProductId)">
+      <Language ID="$($script:EndpointConfig.Deploy.Office.Language)" />
     </Product>
   </Add>
   <Display Level="None" AcceptEULA="TRUE" />
   <Property Name="AUTOACTIVATE" Value="1" />
 </Configuration>
-'@
+"@
             Set-Content -LiteralPath $config -Value $xml -Encoding UTF8
             $process = Start-Process -FilePath $setup `
                 -ArgumentList @('/configure', "`"$config`"") -Wait -PassThru
@@ -723,7 +743,7 @@ function Install-Office365 {
             }
 
             Add-Action 'Microsoft 365 Apps geïnstalleerd' @(
-                'O365BusinessRetail, 64-bit, Current-kanaal, taal nl-nl.'
+                "$($script:EndpointConfig.Deploy.Office.ProductId), $($script:EndpointConfig.Deploy.Office.Architecture)-bit, $($script:EndpointConfig.Deploy.Office.Channel)-kanaal, taal $($script:EndpointConfig.Deploy.Office.Language)."
             )
             return $true
         }
@@ -737,12 +757,10 @@ function Install-Office365 {
 
 function Install-EidSoftware {
     Invoke-DeployStep 'Belgische e-ID software installeren' {
-        $middleware = Install-WingetPackage `
-            'BelgianGovernment.eIDmiddleware' 'Belgische e-ID middleware'
-        $viewer = Install-WingetPackage `
-            'BelgianGovernment.eIDViewer' 'Belgische e-ID Viewer'
-
-        if (-not ($middleware -or $viewer)) {
+        $results = foreach ($package in $script:EndpointConfig.Deploy.EidPackages) {
+            Install-WingetPackage $package.Id $package.Name
+        }
+        if (@($results | Where-Object { $_ }).Count -eq 0) {
             throw 'Geen e-ID-pakket werd geïnstalleerd.'
         }
 
@@ -763,11 +781,7 @@ function Install-EidSoftware {
 }
 
 function Remove-CuratedBloatware {
-    $patterns = @(
-        '*CandyCrush*', '*BubbleWitch*', '*FarmVille*',
-        '*MarchofEmpires*', '*TikTok*', '*Disney*',
-        '*McAfee*', '*WildTangent*'
-    )
+    $patterns = $script:EndpointConfig.Deploy.DebloatPatterns
     $removed = New-Object 'System.Collections.Generic.List[string]'
 
     foreach ($pattern in $patterns) {
@@ -1130,6 +1144,23 @@ function Get-HardwareInventory {
     }
 }
 
+function Add-DeploymentInventoryResult {
+    param($Inventory)
+
+    $details = @(
+        "Model: $($Inventory.Manufacturer) $($Inventory.Model); productnummer: $($Inventory.ProductNumber); serienummer: $($Inventory.SerialNumber)."
+        "Computernaam: $($Inventory.Hostname); besturingssysteem: $($Inventory.OS)."
+        "Processor: $($Inventory.CPU); grafische kaart: $($Inventory.GPU); geheugen: $($Inventory.RAM)."
+        "Schijven: $(if ($Inventory.Disks.Count) { $Inventory.Disks -join '; ' } else { 'Geen lokale schijven gedetecteerd' })."
+        "Netwerk: $(if ($Inventory.Network.Count) { $Inventory.Network -join '; ' } else { 'Geen fysieke adapters gedetecteerd' })."
+        "BitLocker: $($Inventory.BitLocker); TPM: $($Inventory.TPM); herstart vereist: $($Inventory.RebootPending)."
+    ) -join "`r`n"
+
+    Add-LipaCheck -Context $script:RunContext -Id 'deploy-inventory|hardware' `
+        -Section 'Inventaris' -Name 'Hardware en systeemstatus' `
+        -Status 'INFO' -Detail $details | Out-Null
+}
+
 function Get-ServiceCheck {
     param($InstalledApps, $ServiceList, [string]$AppPattern)
 
@@ -1158,6 +1189,10 @@ function Format-TicketBlock {
 function New-TicketOutput {
     param($Inventory)
 
+    $script:RunContext.Metadata.CustomerName = $script:CustomerName
+    $script:RunContext.Metadata.TicketNumber = $script:TicketNumber
+    $script:RunContext.Metadata.ComputerName = $script:ComputerName
+    Add-DeploymentInventoryResult -Inventory $Inventory
     $customerItems = New-Object 'System.Collections.Generic.List[object]'
     $customerItems.Add([pscustomobject]@{
         Title = 'Klantgegevens geregistreerd'
@@ -1365,6 +1400,14 @@ function Write-TicketOutput {
             Add-Warning "Ticketbestand kon niet verwijderd worden: $($_.Exception.Message)"
         }
     }
+
+    $model = Get-LipaReportModel -Context $script:RunContext
+    $reportFiles = Write-LipaReportFiles -Model $model `
+        -OutputDirectory (Split-Path -Parent $script:OutputFile) `
+        -Name "Deploy_$($script:ComputerName)"
+    Write-Status ("Rapportresultaat: {0} | {1} controles, {2} acties" -f `
+        $model.Outcome, $model.Checks.Count, $model.Actions.Count) 'INFO'
+    Write-Status "Endpointrapporten opgeslagen: $($reportFiles.Txt), $($reportFiles.Html), $($reportFiles.Json)" 'OK'
 }
 
 
@@ -1531,7 +1574,7 @@ function Invoke-DashboardAction {
 try {
     if (-not (Test-Administrator)) {
         Write-Status 'Administratorrechten zijn vereist; er wordt om elevation gevraagd.' 'WARN'
-        if (Start-ElevatedCopy) { exit }
+        if (Start-ElevatedCopy) { return }
     }
 
     Write-Host 'Lipa ICT - Windows toestel klaarzetten' -ForegroundColor Cyan

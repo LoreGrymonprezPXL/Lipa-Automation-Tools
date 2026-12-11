@@ -11,8 +11,8 @@ param(
     [string]$CustomerAbbreviation,
     [string]$TicketNumber,
     [string]$ComputerName,
-    [ValidateSet('1', '2', '3', '4', '5', '6')]
-    [string[]]$Modules,
+    [Alias('Modules')]
+    [string[]]$SoftwareModules,
     [switch]$SkipIntake,
     [switch]$SkipBaseline,
     [switch]$SkipWindowsUpdates,
@@ -34,7 +34,8 @@ foreach ($parameterName in $PSBoundParameters.Keys) {
     }
     $script:StartupParameters[$parameterName] = $parameterValue
 }
-$script:ModulesWereProvided = $PSBoundParameters.ContainsKey('Modules')
+$script:ModulesWereProvided = $PSBoundParameters.ContainsKey('SoftwareModules')
+$script:RequestedModules = $SoftwareModules
 $script:Actions = New-Object 'System.Collections.Generic.List[object]'
 $script:Warnings = New-Object 'System.Collections.Generic.List[string]'
 $script:Credentials = New-Object 'System.Collections.Generic.List[object]'
@@ -362,7 +363,13 @@ function Read-Intake {
     }
 
     if ($script:ModulesWereProvided) {
-        $items = @($Modules | Select-Object -Unique)
+        $invalidModules = @($script:RequestedModules | Where-Object {
+            $_ -notin @('1', '2', '3', '4', '5', '6')
+        })
+        if ($invalidModules.Count -gt 0) {
+            throw "Ongeldige modulekeuze: $($invalidModules -join ', '). Kies nummers 1 tot en met 6."
+        }
+        $items = @($script:RequestedModules | Select-Object -Unique)
         if ($items -contains '6' -and $items.Count -gt 1) {
             throw 'Audit-only module 6 kan niet samen met wijzigingsmodules gekozen worden.'
         }

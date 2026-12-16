@@ -112,9 +112,12 @@ local user-profile desktops, including common OneDrive redirections.
 
 ### Windows endpoint provisioning
 
-[`Lipa-Deploy.ps1`](Lipa-Deploy.ps1) optionally imports `config.json` from its
-own directory at startup. A different file path or a one-line JSON object can
-also be entered when prompted, or supplied with `-ConfigPath`. For example:
+[`Lipa-Deploy.ps1`](Lipa-Deploy.ps1) reads
+`%TEMP%\Lipa-Deploy\config.json` at startup. If that file does not exist, the
+script creates a blank template there; fill it in before the next run, or have
+the Autotask integration write it before starting the script. Values left
+blank still fall back to the normal prompts. A different file can be selected
+with `-ConfigPath`. For example:
 
 ```json
 {

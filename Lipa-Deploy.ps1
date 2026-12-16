@@ -125,10 +125,35 @@ function Get-ConfigArray {
 
 function Initialize-JsonConfig {
     $path = $script:ConfigPath
-    if ([string]::IsNullOrWhiteSpace($path) -and $PSScriptRoot) {
-        $candidate = Join-Path $PSScriptRoot 'config.json'
+    if ([string]::IsNullOrWhiteSpace($path) -and $env:TEMP) {
+        $directory = Join-Path $env:TEMP 'Lipa-Deploy'
+        $candidate = Join-Path $directory 'config.json'
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             $path = $candidate
+        }
+        elseif (-not $SkipIntake -and -not $UserPhase) {
+            New-Item -Path $directory -ItemType Directory -Force -ErrorAction Stop | Out-Null
+            $template = [ordered]@{
+                DeviceName = ''
+                CustomerName = ''
+                CustomerAbbreviation = ''
+                TicketNumber = ''
+                CustomerUser = ''
+                CustomerPassword = ''
+                AdminPassword = ''
+                WindowsEdition = ''
+                Language = 'nl-nl'
+                AppsToInstall = @()
+                AppsToSkip = @()
+                InstallTrendMicro = $false
+                InstallOffice = $false
+                OfficeEdition = 'Business'
+                Notes = ''
+            }
+            $template | ConvertTo-Json -Depth 5 |
+                Set-Content -LiteralPath $candidate -Encoding UTF8 -ErrorAction Stop
+            $path = $candidate
+            Write-Status "JSON-template aangemaakt: $candidate" 'INFO'
         }
     }
 

@@ -125,6 +125,8 @@ function Get-ConfigArray {
 
 function Initialize-JsonConfig {
     $path = $script:ConfigPath
+    $json = $null
+    $pastedJson = $false
     if ([string]::IsNullOrWhiteSpace($path) -and $env:TEMP) {
         $directory = Join-Path $env:TEMP 'Lipa-Deploy'
         $candidate = Join-Path $directory 'config.json'
@@ -155,10 +157,26 @@ function Initialize-JsonConfig {
             $path = $candidate
             Write-Status "JSON-template aangemaakt: $candidate" 'INFO'
         }
+
+        if (-not $SkipIntake -and -not $UserPhase) {
+            $inputText = Read-Host "Plak JSON op één regel, geef een JSON-pad op, of druk Enter om $candidate te laden"
+            if (-not [string]::IsNullOrWhiteSpace($inputText)) {
+                if ($inputText.TrimStart().StartsWith('{')) {
+                    $json = $inputText
+                    $path = $candidate
+                    $pastedJson = $true
+                }
+                else {
+                    if (-not (Test-Path -LiteralPath $inputText -PathType Leaf)) {
+                        throw "Configuratiebestand niet gevonden: $inputText"
+                    }
+                    $path = (Resolve-Path -LiteralPath $inputText -ErrorAction Stop).Path
+                }
+            }
+        }
     }
 
-    $json = $null
-    if ($path) {
+    if ($path -and -not $pastedJson) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Configuratiebestand niet gevonden: $path"
         }
@@ -191,6 +209,10 @@ function Initialize-JsonConfig {
     }
     if (-not $script:Config -or $script:Config -isnot [pscustomobject]) {
         throw 'De JSON-configuratie moet een JSON-object zijn.'
+    }
+    if ($pastedJson) {
+        Set-Content -LiteralPath $path -Value $json -Encoding UTF8 -ErrorAction Stop
+        $script:ConfigPath = (Resolve-Path -LiteralPath $path -ErrorAction Stop).Path
     }
 
     foreach ($mapping in @(

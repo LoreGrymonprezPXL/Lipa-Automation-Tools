@@ -116,8 +116,10 @@ local user-profile desktops, including common OneDrive redirections.
 `%TEMP%\Lipa-Deploy\config.json` at startup. If that file does not exist, the
 script creates a blank template there; fill it in before the next run, or have
 the Autotask integration write it before starting the script. Values left
-blank still fall back to the normal prompts. A different file can be selected
-with `-ConfigPath`. For example:
+blank still fall back to the normal prompts. At startup, you can also paste
+the complete JSON on one line, enter another JSON file's path, or press Enter
+to load the Temp file. A different file can be selected with `-ConfigPath`.
+For example:
 
 ```json
 {

@@ -280,6 +280,40 @@ function Get-InstalledSoftware {
         } | Sort-Object Name -Unique
 }
 
+function Get-VendorReadiness {
+    param($System, [object[]]$Software)
+
+    # Added evidence collection for the read-only vendor/model readiness check.
+    $baseboard = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    $evidence = @($Software | ForEach-Object { $_.Name })
+    if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+        $evidence += @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.Name })
+    }
+
+    $binaryPaths = @(
+        "$env:ProgramFiles\HP\HP Image Assistant\HPImageAssistant.exe",
+        "${env:ProgramFiles(x86)}\HP\HP Image Assistant\HPImageAssistant.exe",
+        "$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe",
+        "${env:ProgramFiles(x86)}\Dell\CommandUpdate\dcu-cli.exe",
+        "$env:ProgramFiles(x86)\Lenovo\System Update\tvsu.exe",
+        "$env:ProgramFiles\Lenovo\System Update\tvsu.exe"
+    )
+    foreach ($binaryPath in $binaryPaths) {
+        if (Test-Path -LiteralPath $binaryPath -PathType Leaf) {
+            $evidence += $binaryPath
+        }
+    }
+    if (Get-Module -ListAvailable -Name HPCMSL | Select-Object -First 1) {
+        $evidence += 'HPCMSL'
+    }
+
+    return Get-LipaVendorReadiness -Manufacturer $System.Manufacturer `
+        -Model $System.Model -ProductNumber $System.SystemSKUNumber `
+        -BaseBoardProduct $baseboard.Product -Evidence $evidence
+}
+
 function Test-NameMatch {
     param([string]$Name, [string]$PatternList)
     foreach ($p in ($PatternList -split '\|')) { if ($Name -like $p) { return $true } }
@@ -883,6 +917,44 @@ function Install-App {
     return $null
 }
 
+function Install-MissingVendorTools {
+    # Vendor-tool repair runs only through the explicit fix menu, never during an audit.
+    if ($VerifyOnly) {
+        Say-Info 'VerifyOnly is alleen-lezen; vendor-tools worden niet geïnstalleerd.'
+        return
+    }
+
+    $system = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+    $software = @(Get-InstalledSoftware)
+    $readiness = Get-VendorReadiness -System $system -Software $software
+    $missing = @($readiness.MissingRequired | Where-Object { $_.InstallId })
+    if ($missing.Count -eq 0) {
+        Say-Ok 'Er ontbreken geen automatisch installeerbare verplichte vendor-tools.'
+        return
+    }
+
+    $names = @($missing | ForEach-Object { $_.Name })
+    if (-not (Ask-YesNo "Ontbrekende vendor-tools installeren: $($names -join ', ')?" $false)) {
+        Say-Info 'Vendor-toolinstallatie overgeslagen; de controle-uitkomst blijft openstaan.'
+        return
+    }
+
+    foreach ($tool in $missing) {
+        $app = @{
+            Name = $tool.Name
+            Winget = $tool.InstallId
+            Choco = @()
+        }
+        $result = Install-App $app
+        if ($result) {
+            Log-Action "$($tool.Name) geïnstalleerd via $result"
+        }
+        else {
+            Say-Bad "$($tool.Name) ontbreekt nog; installatie via winget is mislukt of winget is niet beschikbaar."
+        }
+    }
+}
+
 function Action-Software {
     Write-Section '8  Software installeren'
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { Say-Warn 'winget niet gevonden - enkel Chocolatey/download-fallback beschikbaar.' }
@@ -1232,6 +1304,42 @@ function Invoke-Verification {
         foreach ($d in @(Get-PhysicalDisk -ErrorAction SilentlyContinue)) { Add-Check 'Toestel' "Schijfgezondheid: $($d.FriendlyName)" $(if ($d.HealthStatus -eq 'Healthy') { 'OK' } else { 'FAIL' }) "$($d.MediaType), $($d.HealthStatus)" }
     }
 
+    # Added vendor/model/tool checks; missing required tools are reported and only linked to explicit repair.
+    Invoke-Safe 'Vendor' {
+        $vendorReadiness = Get-VendorReadiness -System $cs -Software $software
+        $baseboardProduct = if ($vendorReadiness.BaseBoardProduct) {
+            $vendorReadiness.BaseBoardProduct
+        }
+        else {
+            'niet beschikbaar'
+        }
+        Add-Check 'Vendor' 'Fabrikant, model en producttype' 'INFO' (
+            "$($vendorReadiness.Manufacturer) $($vendorReadiness.Model) " +
+            "($($vendorReadiness.ModelType)); productnummer $($vendorReadiness.ProductNumber); " +
+            "baseboard $baseboardProduct."
+        )
+
+        if ($vendorReadiness.Vendor -eq 'Other') {
+            Add-Check 'Vendor' 'Vendor-tools' 'INFO' `
+                "Geen specifieke vendor-toolcontrole voor fabrikant '$($vendorReadiness.Manufacturer)'."
+        }
+        else {
+            foreach ($tool in $vendorReadiness.Tools) {
+                if ($tool.Present) {
+                    Add-Check 'Vendor' $tool.Name 'OK' 'Vendor-tool is aanwezig.'
+                }
+                elseif ($tool.Optional) {
+                    Add-Check 'Vendor' $tool.Name 'INFO' 'Optionele vendor-tool is niet geïnstalleerd.'
+                }
+                else {
+                    Add-Check 'Vendor' $tool.Name 'FAIL' `
+                        "Ontbreekt voor $($vendorReadiness.Vendor) $($vendorReadiness.Model)." `
+                        -Fix 'VendorTools'
+                }
+            }
+        }
+    }
+
     Invoke-Safe 'Windows' {
         Add-Check 'Windows' 'Editie / build' 'INFO' "$($os.Caption) (build $($os.BuildNumber))"
         $lic = Get-CimInstance SoftwareLicensingProduct -Filter "PartialProductKey IS NOT NULL AND Name LIKE 'Windows%'" | Where-Object { $_.LicenseStatus -eq 1 } | Select-Object -First 1
@@ -1343,29 +1451,65 @@ function Invoke-Verification {
         Add-Check 'Updates' 'Herstart in afwachting' $(if ($pend) { 'WARN' } else { 'OK' }) $(if ($pend) { 'Herstart de pc' } else { 'Geen' })
         $hf = Get-HotFix -ErrorAction SilentlyContinue | Where-Object InstalledOn | Sort-Object InstalledOn -Descending | Select-Object -First 1
         if ($hf) { Add-Check 'Updates' 'Laatste Windows-update' $(if ($hf.InstalledOn -ge (Get-Date).AddDays(-45)) { 'OK' } else { 'WARN' }) "$($hf.HotFixID) op $($hf.InstalledOn.ToString('dd/MM/yyyy'))" }
-        if ($null -ne $script:PendingUpdateCount) {
-            Add-Check 'Updates' 'Openstaande updates' $(if ($script:PendingUpdateCount -eq 0) { 'OK' } else { 'FAIL' }) "$($script:PendingUpdateCount) openstaand (menu 9)"
-        }
-        else {
-            try {
-                $session = New-Object -ComObject Microsoft.Update.Session
-                $pending = Get-LipaComPendingUpdates -Session $session
-                $pendingUpdates = @($pending.Updates)
-                $titles = @()
-                $index = 0
-                foreach ($update in $pendingUpdates) {
-                    $index++
-                    $titles += Get-LipaUpdateTitle -Update $update -Index $index
+        # Added a live Windows Update scan so driver updates are reported even after menu 9.
+        try {
+            $session = New-Object -ComObject Microsoft.Update.Session
+            $pending = Get-LipaComPendingUpdates -Session $session
+            $pendingUpdates = @($pending.Updates)
+            $titles = @()
+            $driverTitles = @()
+            $unknownTypeTitles = @()
+            $index = 0
+            foreach ($update in $pendingUpdates) {
+                $index++
+                $title = Get-LipaUpdateTitle -Update $update -Index $index
+                $titles += $title
+                try {
+                    if ([int]$update.Type -eq 2) { $driverTitles += $title }
                 }
-                Add-Check 'Updates' 'Openstaande updates' `
-                    $(if ($pendingUpdates.Count -eq 0) { 'OK' } else { 'FAIL' }) `
-                    $(if ($pendingUpdates.Count) { $titles -join "`n" } else { 'Geen - up-to-date' })
-                if ($pendingUpdates.Count -eq 0) { $script:PendingUpdateCount = 0 }
+                catch {
+                    $unknownTypeTitles += $title
+                }
             }
-            catch {
+            $script:PendingUpdateCount = $pendingUpdates.Count
+            Add-Check 'Updates' 'Openstaande updates' `
+                $(if ($pendingUpdates.Count -eq 0) { 'OK' } else { 'FAIL' }) `
+                $(if ($pendingUpdates.Count) { $titles -join "`n" } else { 'Geen - up-to-date' }) `
+                -Fix $(if ($pendingUpdates.Count) { 'WindowsUpdates' } else { '' })
+            $driverStatus = if ($driverTitles.Count) {
+                'FAIL'
+            }
+            elseif ($unknownTypeTitles.Count) {
+                'INFO'
+            }
+            else {
+                'OK'
+            }
+            $driverDetail = if ($driverTitles.Count) {
+                $driverTitles -join "`n"
+            }
+            elseif ($unknownTypeTitles.Count) {
+                "Updatetype kon niet worden bepaald voor: $($unknownTypeTitles -join ', ')."
+            }
+            else {
+                'Geen driverupdates gevonden'
+            }
+            Add-Check 'Updates' 'Openstaande driverupdates' $driverStatus $driverDetail `
+                -Fix $(if ($driverTitles.Count) { 'WindowsUpdates' } else { '' })
+        }
+        catch {
+            if ($null -ne $script:PendingUpdateCount) {
+                Add-Check 'Updates' 'Openstaande updates' `
+                    $(if ($script:PendingUpdateCount -eq 0) { 'OK' } else { 'FAIL' }) `
+                    "$($script:PendingUpdateCount) openstaand (laatste controle via menu 9; live controle mislukt)" `
+                    -Fix $(if ($script:PendingUpdateCount) { 'WindowsUpdates' } else { '' })
+            }
+            else {
                 Add-Check 'Updates' 'Openstaande updates' 'INFO' `
                     "Kon niet gecontroleerd worden: $($_.Exception.Message)"
             }
+            Add-Check 'Updates' 'Openstaande driverupdates' 'INFO' `
+                "Niet gecontroleerd omdat Windows Update niet kon worden bevraagd: $($_.Exception.Message)"
         }
     }
 
@@ -1378,8 +1522,8 @@ function Invoke-Verification {
     }
 
     Invoke-Safe 'Hardware' {
-        $bad = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.ConfigManagerErrorCode -ne 0 })
-        if ($bad.Count) { Add-Check 'Hardware' 'Apparaten met driverprobleem' 'FAIL' (($bad | ForEach-Object { "$($_.Name) (code $($_.ConfigManagerErrorCode))" }) -join "`n") }
+        $bad = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { $_.ConfigManagerErrorCode -ne 0 })
+        if ($bad.Count) { Add-Check 'Hardware' 'Apparaten met driverprobleem' 'FAIL' (($bad | ForEach-Object { "$($_.Name) (code $($_.ConfigManagerErrorCode))" }) -join "`n") -Fix 'WindowsUpdates' }
         else { Add-Check 'Hardware' 'Apparaten met driverprobleem' 'OK' 'Geen' }
         foreach ($g in $hw.Gpus) {
             $dd = if ($g.DriverDate) { $g.DriverDate.ToString('dd/MM/yyyy') } else { '?' }
@@ -1465,6 +1609,8 @@ function Action-Check {
 
 function Action-Fix {
     Write-Section 'F  Herstel fouten uit controle'
+    # Added guard: explicit repair actions must remain unavailable in audit-only mode.
+    if ($VerifyOnly) { Say-Info 'VerifyOnly is alleen-lezen; herstelacties zijn uitgeschakeld.'; return }
     if ($script:Results.Count -eq 0) { Say-Info 'Eerst controle uitvoeren...'; Invoke-Verification }
     $fixable = @($script:Results | Where-Object { $_.Status -in 'WARN', 'FAIL' -and $_.Fix -and $script:FixMap.ContainsKey($_.Fix) })
     if ($fixable.Count -eq 0) { Say-Ok 'Niets dat automatisch hersteld kan worden.'; return }
@@ -1833,6 +1979,9 @@ $script:FixMap = @{
     BuiltinAdmin = { Disable-BuiltinAdmin }
     PowerPlan    = { Set-PowerPlanForType }
     Hostname     = { Action-Rename }
+    # Added explicit, user-confirmed repair targets for detected vendor tools and updates.
+    VendorTools  = { Install-MissingVendorTools }
+    WindowsUpdates = { Action-Updates }
 }
 
 function Show-MenuBox {

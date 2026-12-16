@@ -1147,6 +1147,35 @@ function Get-HardwareInventory {
 function Add-DeploymentInventoryResult {
     param($Inventory)
 
+    # Added readiness checks: report vendor/model and missing tools without installing anything here.
+    $vendorEvidence = @(Get-InstalledApplication)
+    if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+        $vendorEvidence += @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.Name })
+    }
+    $vendorBinaryPaths = @(
+        "$env:ProgramFiles\HP\HP Image Assistant\HPImageAssistant.exe",
+        "${env:ProgramFiles(x86)}\HP\HP Image Assistant\HPImageAssistant.exe",
+        "$env:ProgramFiles\Dell\CommandUpdate\dcu-cli.exe",
+        "${env:ProgramFiles(x86)}\Dell\CommandUpdate\dcu-cli.exe",
+        "$env:ProgramFiles(x86)\Lenovo\System Update\tvsu.exe",
+        "$env:ProgramFiles\Lenovo\System Update\tvsu.exe"
+    )
+    foreach ($vendorBinaryPath in $vendorBinaryPaths) {
+        if (Test-Path -LiteralPath $vendorBinaryPath -PathType Leaf) {
+            $vendorEvidence += $vendorBinaryPath
+        }
+    }
+    if (Get-Module -ListAvailable -Name HPCMSL | Select-Object -First 1) {
+        $vendorEvidence += 'HPCMSL'
+    }
+    $baseboard = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    $vendorReadiness = Get-LipaVendorReadiness `
+        -Manufacturer $Inventory.Manufacturer -Model $Inventory.Model `
+        -ProductNumber $Inventory.ProductNumber -BaseBoardProduct $baseboard.Product `
+        -Evidence $vendorEvidence
+
     $details = @(
         "Model: $($Inventory.Manufacturer) $($Inventory.Model); productnummer: $($Inventory.ProductNumber); serienummer: $($Inventory.SerialNumber)."
         "Computernaam: $($Inventory.Hostname); besturingssysteem: $($Inventory.OS)."
@@ -1159,6 +1188,122 @@ function Add-DeploymentInventoryResult {
     Add-LipaCheck -Context $script:RunContext -Id 'deploy-inventory|hardware' `
         -Section 'Inventaris' -Name 'Hardware en systeemstatus' `
         -Status 'INFO' -Detail $details | Out-Null
+
+    Add-LipaCheck -Context $script:RunContext -Id 'deploy-vendor|model' `
+        -Section 'Vendor' -Name 'Fabrikant, model en producttype' -Status 'INFO' `
+        -Detail (
+            "$($vendorReadiness.Manufacturer) $($vendorReadiness.Model) " +
+            "($($vendorReadiness.ModelType)); productnummer $($vendorReadiness.ProductNumber); " +
+            "baseboard $(if ($vendorReadiness.BaseBoardProduct) { $vendorReadiness.BaseBoardProduct } else { 'niet beschikbaar' })."
+        ) |
+        Out-Null
+
+    if ($vendorReadiness.Vendor -eq 'Other') {
+        Add-LipaCheck -Context $script:RunContext -Id 'deploy-vendor|tools' `
+            -Section 'Vendor' -Name 'Vendor-tools' -Status 'INFO' `
+            -Detail "Geen specifieke vendor-toolcontrole voor fabrikant '$($vendorReadiness.Manufacturer)'." |
+            Out-Null
+    }
+    else {
+        foreach ($tool in $vendorReadiness.Tools) {
+            $status = if ($tool.Present) { 'OK' } elseif ($tool.Optional) { 'INFO' } else { 'FAIL' }
+            $detail = if ($tool.Present) {
+                'Vendor-tool is aanwezig.'
+            }
+            elseif ($tool.Optional) {
+                'Optionele vendor-tool is niet geïnstalleerd.'
+            }
+            else {
+                "Verplichte vendor-tool ontbreekt voor $($vendorReadiness.Vendor) $($vendorReadiness.Model)."
+            }
+            Add-LipaCheck -Context $script:RunContext `
+                -Id "deploy-vendor|$($tool.Name -replace '[^A-Za-z0-9]+', '-')" `
+                -Section 'Vendor' -Name $tool.Name -Status $status -Detail $detail | Out-Null
+        }
+    }
+
+    # Added hardware/update checks to keep these issues visible in the standard report.
+    try {
+        $devicesWithErrors = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop |
+            Where-Object { $_.ConfigManagerErrorCode -ne 0 })
+        if ($devicesWithErrors.Count) {
+            $deviceDetails = @($devicesWithErrors | ForEach-Object {
+                "$($_.Name) (code $($_.ConfigManagerErrorCode))"
+            }) -join "`r`n"
+            Add-LipaCheck -Context $script:RunContext -Id 'deploy-drivers|device-errors' `
+                -Section 'Drivers' -Name 'Apparaten met driverprobleem' -Status 'FAIL' `
+                -Detail $deviceDetails | Out-Null
+        }
+        else {
+            Add-LipaCheck -Context $script:RunContext -Id 'deploy-drivers|device-errors' `
+                -Section 'Drivers' -Name 'Apparaten met driverprobleem' -Status 'OK' `
+                -Detail 'Geen apparaten met een gemelde configuratiefout.' | Out-Null
+        }
+    }
+    catch {
+        Add-LipaCheck -Context $script:RunContext -Id 'deploy-drivers|device-errors' `
+            -Section 'Drivers' -Name 'Apparaten met driverprobleem' -Status 'INFO' `
+            -Detail "Niet gecontroleerd: $($_.Exception.Message)" | Out-Null
+    }
+
+    try {
+        $updateSession = New-Object -ComObject Microsoft.Update.Session
+        $updateSearcher = $updateSession.CreateUpdateSearcher()
+        $updateResult = $updateSearcher.Search('IsInstalled=0 and IsHidden=0')
+        $pendingUpdates = @()
+        for ($updateIndex = 0; $updateIndex -lt $updateResult.Updates.Count; $updateIndex++) {
+            $pendingUpdates += $updateResult.Updates.Item($updateIndex)
+        }
+        $pendingTitles = @($pendingUpdates | ForEach-Object { $_.Title })
+        $pendingDriverTitles = @()
+        $unknownUpdateTypeTitles = @()
+        foreach ($pendingUpdate in $pendingUpdates) {
+            try {
+                if ([int]$pendingUpdate.Type -eq 2) {
+                    $pendingDriverTitles += $pendingUpdate.Title
+                }
+            }
+            catch {
+                $unknownUpdateTypeTitles += $pendingUpdate.Title
+            }
+        }
+
+        Add-LipaCheck -Context $script:RunContext -Id 'deploy-updates|pending' `
+            -Section 'Updates' -Name 'Openstaande Windows-updates' `
+            -Status $(if ($pendingUpdates.Count) { 'FAIL' } else { 'OK' }) `
+            -Detail $(if ($pendingUpdates.Count) { $pendingTitles -join "`r`n" } else { 'Geen openstaande updates.' }) |
+            Out-Null
+        $driverCheckStatus = if ($pendingDriverTitles.Count) {
+            'FAIL'
+        }
+        elseif ($unknownUpdateTypeTitles.Count) {
+            'INFO'
+        }
+        else {
+            'OK'
+        }
+        $driverCheckDetail = if ($pendingDriverTitles.Count) {
+            $pendingDriverTitles -join "`r`n"
+        }
+        elseif ($unknownUpdateTypeTitles.Count) {
+            "Updatetype kon niet worden bepaald voor: $($unknownUpdateTypeTitles -join ', ')."
+        }
+        else {
+            'Geen driverupdates gevonden.'
+        }
+        Add-LipaCheck -Context $script:RunContext -Id 'deploy-updates|drivers' `
+            -Section 'Updates' -Name 'Openstaande driverupdates' `
+            -Status $driverCheckStatus -Detail $driverCheckDetail | Out-Null
+    }
+    catch {
+        Add-LipaCheck -Context $script:RunContext -Id 'deploy-updates|pending' `
+            -Section 'Updates' -Name 'Openstaande Windows-updates' -Status 'INFO' `
+            -Detail "Niet gecontroleerd: $($_.Exception.Message)" | Out-Null
+        Add-LipaCheck -Context $script:RunContext -Id 'deploy-updates|drivers' `
+            -Section 'Updates' -Name 'Openstaande driverupdates' -Status 'INFO' `
+            -Detail 'Niet afzonderlijk gecontroleerd omdat Windows Update niet kon worden bevraagd.' |
+            Out-Null
+    }
 }
 
 function Get-ServiceCheck {

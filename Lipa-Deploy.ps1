@@ -67,7 +67,23 @@ function Write-Status {
         'FAIL' { 'Red' }
         default { 'Cyan' }
     }
-    Write-Host "[$Level] $Message" -ForegroundColor $colour
+    Write-Host ("  [{0}] {1}" -f $Level, $Message) -ForegroundColor $colour
+}
+
+function Write-SectionHeader {
+    param([string]$Title, [string]$Color = 'Cyan')
+
+    Write-Host ''
+    Write-Host "  $Title" -ForegroundColor $Color
+    $ruleLength = [Math]::Min([Math]::Max($Title.Length, 24), 64)
+    Write-Host ('  ' + ('-' * $ruleLength)) -ForegroundColor DarkGray
+}
+
+function Write-MenuOption {
+    param([string]$Key, [string]$Description)
+
+    Write-Host ("  [{0}]  " -f $Key) -ForegroundColor Cyan -NoNewline
+    Write-Host $Description
 }
 
 function Add-Action {
@@ -560,10 +576,16 @@ function Read-Intake {
         return
     }
 
+    Write-SectionHeader 'TOESTEL EN SOFTWARE'
+    Write-Host "  Detectie: $($Profile.OS.Caption), editie $script:Edition, toesteltype $script:FormFactor"
     Write-Host ''
-    Write-Host "Detectie: $($Profile.OS.Caption), editie $script:Edition, toesteltype $script:FormFactor"
-    Write-Host 'Modules: [1] Basissoftware  [2] Microsoft 365 Apps  [3] Belgische e-ID'
-    Write-Host '         [4] Bloatware verwijderen  [5] Domein/VPN  [6] Alleen audit'
+    Write-Host '  SOFTWAREMODULES' -ForegroundColor DarkGray
+    Write-MenuOption '1' 'Basissoftware'
+    Write-MenuOption '2' 'Microsoft 365 Apps'
+    Write-MenuOption '3' 'Belgische e-ID'
+    Write-MenuOption '4' 'Bloatware verwijderen'
+    Write-MenuOption '5' 'Domein/VPN'
+    Write-MenuOption '6' 'Alleen audit'
 
     while ($true) {
         $selection = (Read-Host 'Kies nummers gescheiden door komma, bv. 1,2,5 (standaard 1,2)').Trim()
@@ -1862,11 +1884,11 @@ function Write-TicketOutput {
 
     $combined = $Blocks.Customer + "`r`n`r`n" + $Blocks.Internal
 
-    Write-Host ''
-    Write-Host '========== KLANTBLOK ==========' -ForegroundColor Cyan
+    Write-SectionHeader 'TICKETRAPPORT'
+    Write-Host '  KLANTBLOK' -ForegroundColor Cyan
     Write-Host $Blocks.Customer
     Write-Host ''
-    Write-Host '========== TECHNISCHE NOTITIE ==========' -ForegroundColor Yellow
+    Write-Host '  TECHNISCHE NOTITIE' -ForegroundColor Yellow
     Write-Host $Blocks.Internal
 
     try {
@@ -1958,29 +1980,29 @@ function Invoke-HandoverCheck {
 
 function Show-DeployDashboard {
     Clear-Host
-    Write-Host '+----------------------------------------------------------+' -ForegroundColor Cyan
-    Write-Host '| LIPA ICT - WINDOWS DEPLOY DASHBOARD                      |' -ForegroundColor Cyan
-    Write-Host '+----------------------------------------------------------+' -ForegroundColor Cyan
-    Write-Host '| 1  Volledige configuratie (baseline, modules en updates) |'
-    Write-Host '| 2  Alleen de geselecteerde softwaremodules              |'
-    Write-Host '| 3  Alleen systeem-baseline                               |'
-    Write-Host '| 4  Alleen Windows-updates en fabrikantupdatescans       |'
-    Write-Host '| 5  Alleen controleren en ticketrapport maken             |'
-    Write-Host '| 6  Handover Check openen (controle en gericht herstel)   |'
-    Write-Host '| 7  Ticketrapport maken van de huidige toestand           |'
-    Write-Host '| Q  Stoppen                                                |'
-    Write-Host '+----------------------------------------------------------+' -ForegroundColor Cyan
+    Write-SectionHeader 'LIPA ICT  /  WINDOWS DEPLOYMENT'
+    Write-Host '  Werkplek klaarzetten en controleren' -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host '  UITVOEREN' -ForegroundColor DarkGray
+    Write-MenuOption '1' 'Volledige configuratie  |  baseline, modules en updates'
+    Write-MenuOption '2' 'Geselecteerde softwaremodules'
+    Write-MenuOption '3' 'Systeem-baseline'
+    Write-MenuOption '4' 'Windows- en fabrikantupdates'
+    Write-MenuOption '5' 'Controle en ticketrapport'
+    Write-MenuOption '6' 'Handover Check  |  controle en gericht herstel'
+    Write-MenuOption '7' 'Ticketrapport van de huidige toestand'
+    Write-MenuOption 'Q' 'Stoppen'
     $skipOptions = @()
     if ($SkipBaseline) { $skipOptions += 'baseline' }
     if ($SkipWindowsUpdates) { $skipOptions += 'Windows Updates' }
     if ($SkipVendorUpdateScans) { $skipOptions += 'fabrikantupdatescan' }
     if ($skipOptions.Count -gt 0) {
-        Write-Host "Overgeslagen: $($skipOptions -join ', ')" -ForegroundColor Yellow
+        Write-Host "  Overgeslagen: $($skipOptions -join ', ')" -ForegroundColor Yellow
     }
     if ($SkipIntake) {
-        Write-Host 'Intake overgeslagen: huidige toestelnaam behouden; geen lokaal account of modules tenzij expliciet gekozen.' -ForegroundColor Yellow
+        Write-Host '  Intake overgeslagen: huidige toestelnaam behouden; geen lokaal account of modules tenzij expliciet gekozen.' -ForegroundColor Yellow
     }
-    Write-Host 'De klantprofiel-fase start bij de eerstvolgende interactieve aanmelding van de lokale klantgebruiker.' -ForegroundColor Yellow
+    Write-Host '  Klantprofiel-fase start bij de eerstvolgende aanmelding van de lokale klantgebruiker.' -ForegroundColor DarkGray
     Write-Host ''
 }
 
@@ -2100,7 +2122,6 @@ try {
     }
 
     Initialize-JsonConfig
-    Write-Host 'Lipa ICT - Windows toestel klaarzetten' -ForegroundColor Cyan
     $intakeReady = $false
 
     while ($true) {
@@ -2121,7 +2142,7 @@ try {
             else {
                 if (-not $intakeReady) {
                     $profile = Get-DeviceProfile
-                    Write-Host "Detectie: $($profile.OS.Caption), editie $script:Edition, toesteltype $script:FormFactor"
+                    Write-Host "  Detectie: $($profile.OS.Caption), editie $script:Edition, toesteltype $script:FormFactor"
                     if ($script:Config.WindowsEdition -and
                         ([string]$script:Config.WindowsEdition -notmatch [regex]::Escape($script:Edition))) {
                         Add-Warning "WindowsEdition is een gewenste configuratiewaarde; dit script wijzigt de Windows-editie niet (huidig: $script:Edition)."

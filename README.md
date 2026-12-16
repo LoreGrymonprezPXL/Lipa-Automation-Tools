@@ -109,6 +109,11 @@ back to the built-in Windows Update API; the fallback processes updates
 individually so one failing update does not stop the rest. The SOS Lipa
 presence check searches the public desktop, known-folder desktop paths and
 local user-profile desktops, including common OneDrive redirections.
+The automatic checks also report the detected vendor/model, required vendor
+tools, pending Windows/driver updates, and Plug and Play device errors. Unknown
+vendors are informational rather than failures. `-VerifyOnly` stays
+read-only; in the normal workflow, `F` offers confirmed repairs for missing
+vendor tools and pending updates.
 
 ### Windows endpoint provisioning
 
@@ -355,6 +360,11 @@ This runs the current contents of `main`; review the approved script before exec
 | 6 | Audit only; cannot be combined with configuration modules |
 
 A normal setup also installs available Windows updates and launches detected HP/Dell tools for update scans. Review the scan results and technical note; this script does not install vendor drivers or firmware. Restart when the device name or Windows updates require it, then verify the result.
+
+The deployment report also checks the hardware vendor/model, expected vendor
+tools, pending Windows and driver updates, and devices reporting driver errors.
+Missing required vendor tools and pending updates are reported as failures;
+optional tools and unsupported vendors are informational.
 
 The Handover Check remains separate. Its `F` action offers repairable warnings and failures so you can select only the items to fix. If its script is not beside Lipa-Deploy, the dashboard downloads it to a temporary file and removes it after use. If audit-only was selected during intake, baseline and update actions require explicit confirmation before making changes.
 

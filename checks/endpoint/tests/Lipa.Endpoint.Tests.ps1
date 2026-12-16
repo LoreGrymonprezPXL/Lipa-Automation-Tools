@@ -18,6 +18,45 @@ Assert-True (-not (Test-LipaHostname -Name 'LIPA-PC01-' -MaxLength 15)) 'Een hos
 Assert-True (-not (Test-LipaHostname -Name '12345' -MaxLength 15)) 'Een volledig numerieke hostname werd aanvaard.'
 Assert-True (-not (Test-LipaHostname -Name 'TOO-LONG-HOSTNAME' -MaxLength 15)) 'Een te lange hostname werd aanvaard.'
 
+$lenovoReadiness = Get-LipaVendorReadiness -Manufacturer 'LENOVO' `
+    -Model 'ThinkPad T14 Gen 4' -ProductNumber '21HD' `
+    -BaseBoardProduct 'Lenovo board' `
+    -Evidence @('Lenovo Commercial Vantage')
+Assert-True ($lenovoReadiness.ModelType -eq 'Zakelijk') 'ThinkPad werd niet als zakelijk toestel herkend.'
+Assert-True ($lenovoReadiness.Tools[0].Name -eq 'Lenovo Commercial Vantage' -and
+    $lenovoReadiness.Tools[0].Present) 'Commercial Vantage werd niet correct gecontroleerd.'
+Assert-True ($lenovoReadiness.MissingRequired.Name -contains 'Lenovo System Update') `
+    'Een ontbrekende Lenovo System Update werd niet gemeld.'
+
+$consumerLenovo = Get-LipaVendorReadiness -Manufacturer 'Lenovo' `
+    -Model 'IdeaPad Yoga 7' -Evidence @()
+Assert-True ($consumerLenovo.ModelType -eq 'Consument' -and
+    $consumerLenovo.Tools[0].InstallId -eq '9WZDNCRFJ4MV') `
+    'Een consumenten-Lenovo kreeg niet de juiste Vantage-selectie.'
+
+$unknownLenovo = Get-LipaVendorReadiness -Manufacturer 'Lenovo' `
+    -Model 'Unknown platform' -Evidence @()
+Assert-True ($unknownLenovo.ModelType -eq 'Niet herkend' -and
+    $unknownLenovo.Tools[0].Optional -and -not $unknownLenovo.Tools[0].InstallId) `
+    'Een onbekend Lenovo-model kreeg onterecht een Vantage-variant toegewezen.'
+
+$hpReadiness = Get-LipaVendorReadiness -Manufacturer 'HP Inc.' `
+    -Model 'EliteBook 840' -Evidence @('AD2F1837.HPSupportAssistant')
+Assert-True ($hpReadiness.Tools[0].Present -and
+    $hpReadiness.ModelType -eq 'Zakelijk') 'HP Support Assistant/modeltype werd niet herkend.'
+Assert-True ($hpReadiness.MissingOptional.Name -contains 'HP Image Assistant') `
+    'Ontbrekende optionele HP Image Assistant werd niet afzonderlijk gerapporteerd.'
+
+$dellReadiness = Get-LipaVendorReadiness -Manufacturer 'Dell Inc.' `
+    -Model 'OptiPlex 7010' -Evidence @('C:\Program Files\Dell\CommandUpdate\dcu-cli.exe')
+Assert-True ($dellReadiness.ModelType -eq 'Zakelijk' -and
+    $dellReadiness.Tools[0].Present) 'Dell Command | Update werd niet herkend.'
+
+$otherReadiness = Get-LipaVendorReadiness -Manufacturer 'Acer' `
+    -Model 'Aspire' -Evidence @()
+Assert-True ($otherReadiness.Vendor -eq 'Other' -and
+    $otherReadiness.Tools.Count -eq 0) 'Een niet-ondersteunde fabrikant kreeg vendor-tools.'
+
 $emptyCollection = [pscustomobject]@{ Count = 0; Values = @() }
 $emptyCollection | Add-Member -MemberType ScriptMethod -Name Item -Value {
     param([int]$Index)

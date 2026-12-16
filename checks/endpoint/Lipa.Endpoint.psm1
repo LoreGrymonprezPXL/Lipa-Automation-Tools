@@ -435,6 +435,165 @@ function Test-LipaHostname {
         $Name -match '^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$')
 }
 
+# Added shared, side-effect-free vendor/model classification for audit reports.
+function Get-LipaVendorReadiness {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()][string]$Manufacturer,
+        [AllowEmptyString()][string]$Model,
+        [AllowEmptyString()][string]$ProductNumber,
+        [AllowEmptyString()][string]$BaseBoardProduct,
+        [string[]]$Evidence = @()
+    )
+
+    $vendor = if ($Manufacturer -match '(?i)HP|Hewlett.?Packard') {
+        'HP'
+    }
+    elseif ($Manufacturer -match '(?i)Lenovo') {
+        'Lenovo'
+    }
+    elseif ($Manufacturer -match '(?i)Dell') {
+        'Dell'
+    }
+    else {
+        'Other'
+    }
+
+    $modelType = 'Niet herkend'
+    $definitions = @()
+    switch ($vendor) {
+        'Lenovo' {
+            if ($Model -match '(?i)ThinkPad|ThinkCentre|ThinkBook') {
+                $modelType = 'Zakelijk'
+                $vantageName = 'Lenovo Commercial Vantage'
+                $vantageId = '9NR5B8GVVM13'
+                $vantageOptional = $false
+            }
+            elseif ($Model -match '(?i)IdeaPad|IdeaCentre|Yoga|Legion') {
+                $modelType = 'Consument'
+                $vantageName = 'Lenovo Vantage'
+                $vantageId = '9WZDNCRFJ4MV'
+                $vantageOptional = $false
+            }
+            else {
+                $vantageName = 'Lenovo Vantage (modeltype niet herkend)'
+                $vantageId = $null
+                $vantageOptional = $true
+            }
+            $definitions = @(
+                @{
+                    Name = $vantageName
+                    InstallId = $vantageId
+                    Source = 'msstore'
+                    Optional = $vantageOptional
+                    Patterns = @(
+                        '*Lenovo Commercial Vantage*',
+                        '*LenovoCommercialVantage*',
+                        '*Lenovo Vantage*',
+                        '*LenovoCompanion*',
+                        '*LenovoSettingsforEnterprise*'
+                    )
+                },
+                @{
+                    Name = 'Lenovo System Update'
+                    InstallId = 'Lenovo.SystemUpdate'
+                    Source = 'winget'
+                    Optional = $false
+                    Patterns = @('*Lenovo System Update*', '*LenovoSystemUpdate*', '*tvsu.exe*')
+                }
+            )
+        }
+        'HP' {
+            $modelType = if ($Model -match '(?i)EliteBook|ProBook|EliteDesk|ProDesk|ZBook|Z[0-9]') {
+                'Zakelijk'
+            }
+            elseif ($Model -match '(?i)Pavilion|Envy|Spectre|Omen|Victus|Stream') {
+                'Consument'
+            }
+            else {
+                'Niet herkend'
+            }
+            $definitions = @(
+                @{
+                    Name = 'HP Support Assistant'
+                    InstallId = '9WZDNCRFHVN5'
+                    Source = 'msstore'
+                    Optional = $false
+                    Patterns = @('*HP Support Assistant*', '*HPSupportAssistant*', '*AD2F1837.HPSupportAssistant*')
+                },
+                @{
+                    Name = 'HP Image Assistant'
+                    InstallId = 'HP.ImageAssistant'
+                    Source = 'winget'
+                    Optional = $true
+                    Patterns = @('*HP Image Assistant*', '*HPImageAssistant.exe*')
+                },
+                @{
+                    Name = 'HP Client Management Script Library'
+                    InstallId = $null
+                    Source = 'PowerShell Gallery'
+                    Optional = $true
+                    Patterns = @('*HPCMSL*')
+                }
+            )
+        }
+        'Dell' {
+            $modelType = if ($Model -match '(?i)Latitude|OptiPlex|Precision|Vostro|PowerEdge') {
+                'Zakelijk'
+            }
+            elseif ($Model -match '(?i)Inspiron|XPS|Alienware') {
+                'Consument'
+            }
+            else {
+                'Niet herkend'
+            }
+            $definitions = @(
+                @{
+                    Name = 'Dell Command | Update'
+                    InstallId = 'Dell.CommandUpdate'
+                    Source = 'winget'
+                    Optional = $false
+                    Patterns = @('*Dell Command*Update*', '*dcu-cli.exe*')
+                }
+            )
+        }
+    }
+
+    $tools = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($definition in $definitions) {
+        $present = $false
+        foreach ($entry in $Evidence) {
+            if ($null -eq $entry) { continue }
+            foreach ($pattern in $definition.Patterns) {
+                if ([string]$entry -like $pattern) {
+                    $present = $true
+                    break
+                }
+            }
+            if ($present) { break }
+        }
+        $tools.Add([pscustomobject]@{
+            Name = $definition.Name
+            InstallId = $definition.InstallId
+            Source = $definition.Source
+            Optional = $definition.Optional
+            Present = $present
+        })
+    }
+
+    return [pscustomobject]@{
+        Vendor = $vendor
+        Manufacturer = $Manufacturer
+        Model = $Model
+        ModelType = $modelType
+        ProductNumber = $ProductNumber
+        BaseBoardProduct = $BaseBoardProduct
+        Tools = $tools.ToArray()
+        MissingRequired = @($tools | Where-Object { -not $_.Present -and -not $_.Optional })
+        MissingOptional = @($tools | Where-Object { -not $_.Present -and $_.Optional })
+    }
+}
+
 function Test-LipaAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -504,6 +663,7 @@ Export-ModuleMember -Function @(
     'ConvertTo-LipaHtmlReport',
     'Write-LipaReportFiles',
     'Get-LipaEndpointConfig',
+    'Get-LipaVendorReadiness',
     'Test-LipaHostname',
     'Test-LipaAdministrator',
     'Start-LipaElevatedProcess'

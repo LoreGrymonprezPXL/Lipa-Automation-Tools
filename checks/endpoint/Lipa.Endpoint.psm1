@@ -124,6 +124,80 @@ function Add-LipaWarning {
         -Name $Name -Status WARN -Detail $Detail -Visibility Internal
 }
 
+function Get-LipaCollectionItems {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][object]$Collection,
+        [string]$CollectionName = 'collection'
+    )
+
+    if ($null -eq $Collection) { return @() }
+    try {
+        $countValue = $Collection.Count
+        if ($null -eq $countValue) { throw 'Count is null.' }
+        $count = [int]$countValue
+    }
+    catch {
+        throw "De $CollectionName heeft geen geldige Count-eigenschap: $($_.Exception.Message)"
+    }
+    if ($count -lt 0) { throw "De $CollectionName gaf een ongeldige Count terug: $count." }
+
+    $items = New-Object 'System.Collections.Generic.List[object]'
+    for ($index = 0; $index -lt $count; $index++) {
+        try {
+            $currentCountValue = $Collection.Count
+            if ($null -eq $currentCountValue) { throw 'Count is null.' }
+            $currentCount = [int]$currentCountValue
+        }
+        catch {
+            throw "De $CollectionName kon niet opnieuw worden geteld: $($_.Exception.Message)"
+        }
+        if ($index -ge $currentCount) { break }
+
+        try {
+            $item = $Collection.Item([int]$index)
+        }
+        catch {
+            try {
+                $currentCountValue = $Collection.Count
+                if ($null -eq $currentCountValue) { throw 'Count is null.' }
+                $currentCount = [int]$currentCountValue
+            }
+            catch { throw "Index $index van $CollectionName kon niet worden gelezen: $($_.Exception.Message)" }
+            if ($index -ge $currentCount) { break }
+            throw "Index $index van $CollectionName kon niet worden gelezen: $($_.Exception.Message)"
+        }
+        if ($null -eq $item) {
+            throw "Index $index van $CollectionName leverde geen item op."
+        }
+        $items.Add($item)
+    }
+
+    return $items.ToArray()
+}
+
+function Find-LipaDesktopFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string[]]$DesktopPaths,
+        [Parameter(Mandatory)][string]$FileName
+    )
+
+    if ([string]::IsNullOrWhiteSpace($FileName) -or
+        [IO.Path]::GetFileName($FileName) -ne $FileName) {
+        throw "Ongeldige desktop-bestandsnaam: '$FileName'."
+    }
+
+    foreach ($desktopPath in $DesktopPaths) {
+        if ([string]::IsNullOrWhiteSpace($desktopPath)) { continue }
+        $candidate = Join-Path $desktopPath $FileName
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return Get-Item -LiteralPath $candidate -ErrorAction Stop
+        }
+    }
+    return $null
+}
+
 function Invoke-LipaStep {
     [CmdletBinding()]
     param(
@@ -422,6 +496,8 @@ Export-ModuleMember -Function @(
     'Add-LipaAction',
     'Add-LipaCheck',
     'Add-LipaWarning',
+    'Get-LipaCollectionItems',
+    'Find-LipaDesktopFile',
     'Invoke-LipaStep',
     'Get-LipaReportModel',
     'ConvertTo-LipaTextReport',

@@ -641,16 +641,78 @@ function Action-Debloat {
     $script:Done['7'] = $true
 }
 
+function Get-LipaDesktopPaths {
+    $paths = New-Object 'System.Collections.Generic.List[string]'
+    $paths.Add([Environment]::GetFolderPath('CommonDesktopDirectory'))
+    $paths.Add([Environment]::GetFolderPath('Desktop'))
+    $paths.Add('C:\Users\Public\Desktop')
+
+    $profilePaths = New-Object 'System.Collections.Generic.List[string]'
+    if ($env:USERPROFILE) { $profilePaths.Add($env:USERPROFILE) }
+    if ($env:OneDrive) { $paths.Add((Join-Path $env:OneDrive 'Desktop')) }
+    if ($env:OneDriveCommercial) { $paths.Add((Join-Path $env:OneDriveCommercial 'Desktop')) }
+    if ($env:OneDriveConsumer) { $paths.Add((Join-Path $env:OneDriveConsumer 'Desktop')) }
+
+    $customer = if ($script:CustomerUserResolved) { $script:CustomerUserResolved } else { $CustomerUser }
+    if ($customer) {
+        $paths.Add((Join-Path (Join-Path 'C:\Users' $customer) 'Desktop'))
+        $profilePaths.Add((Join-Path 'C:\Users' $customer))
+    }
+
+    $profiles = @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.Special -and $_.LocalPath })
+    foreach ($profile in $profiles) {
+        $profilePaths.Add($profile.LocalPath)
+
+        $hivePath = "Registry::HKEY_USERS\$($profile.SID)\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+        $desktopValue = (Get-ItemProperty -LiteralPath $hivePath -Name Desktop `
+            -ErrorAction SilentlyContinue).Desktop
+        if ($desktopValue) {
+            $desktopValue = $desktopValue.Replace('%USERPROFILE%', $profile.LocalPath)
+            $paths.Add([Environment]::ExpandEnvironmentVariables($desktopValue))
+        }
+    }
+
+    foreach ($profilePath in @($profilePaths | Where-Object { $_ } | Select-Object -Unique)) {
+        $paths.Add((Join-Path $profilePath 'Desktop'))
+        $paths.Add((Join-Path (Join-Path $profilePath 'OneDrive') 'Desktop'))
+        Get-ChildItem -LiteralPath $profilePath -Directory -Filter 'OneDrive*' `
+            -ErrorAction SilentlyContinue | ForEach-Object {
+                $paths.Add((Join-Path $_.FullName 'Desktop'))
+            }
+    }
+
+    $currentDesktop = (Get-ItemProperty `
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' `
+        -Name Desktop -ErrorAction SilentlyContinue).Desktop
+    if ($currentDesktop) {
+        $paths.Add([Environment]::ExpandEnvironmentVariables($currentDesktop))
+    }
+
+    return @($paths | Where-Object { $_ } | Select-Object -Unique)
+}
+
+function Get-LipaDesktopFiles {
+    param([string[]]$DesktopPaths)
+
+    if (-not $DesktopPaths) { $DesktopPaths = Get-LipaDesktopPaths }
+    foreach ($path in $DesktopPaths) {
+        if (Test-Path -LiteralPath $path -PathType Container) {
+            Get-ChildItem -LiteralPath $path -File -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-LipaSplashtopFile {
+    $expectedName = [IO.Path]::GetFileName($SplashtopDesktopName)
+    return Find-LipaDesktopFile -DesktopPaths (Get-LipaDesktopPaths) `
+        -FileName $expectedName
+}
+
 function Test-AppInstalled {
     param($App, $Software)
     if ($App.Special -eq 'Splashtop') {
-        $desktopPaths = @(
-            'C:\Users\Public\Desktop',
-            (Join-Path $env:USERPROFILE 'Desktop')
-        )
-        $customer = if ($script:CustomerUserResolved) { $script:CustomerUserResolved } else { $CustomerUser }
-        if ($customer) { $desktopPaths += Join-Path (Join-Path 'C:\Users' $customer) 'Desktop' }
-        return [bool]($desktopPaths | Where-Object { Test-Path -LiteralPath (Join-Path $_ $SplashtopDesktopName) })
+        return [bool](Get-LipaSplashtopFile)
     }
     if (-not $App.Match) { return $false }
     foreach ($s in $Software) { if (Test-NameMatch $s.Name $App.Match) { return $true } }
@@ -691,14 +753,25 @@ function Install-ChocolateyIfNeeded {
 
 function Install-Splashtop {
     $dl = Join-Path $env:USERPROFILE 'Downloads'
-    $target = Join-Path 'C:\Users\Public\Desktop' $SplashtopDesktopName
+    if (Get-LipaSplashtopFile) {
+        Say-Ok 'SOS Lipa staat al op een bureaublad.'
+        return 'present'
+    }
+
+    $targetDesktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+    if (-not $targetDesktop) { $targetDesktop = 'C:\Users\Public\Desktop' }
+    if (-not (Test-Path -LiteralPath $targetDesktop -PathType Container)) {
+        New-Item -Path $targetDesktop -ItemType Directory -Force -ErrorAction Stop | Out-Null
+    }
+    $target = Join-Path $targetDesktop $SplashtopDesktopName
     if ($script:SplashtopDownloadJob -and $script:SplashtopDownloadJob.State -eq 'Running') {
         Say-Info 'Splashtop wordt al gedownload; je kan verder.'
         return 'pending'
     }
 
     Update-SplashtopDownload
-    $file = Get-ChildItem -LiteralPath $dl -Filter '*Splashtop*.exe' -File -ErrorAction SilentlyContinue |
+    $file = Get-ChildItem -LiteralPath $dl -Filter '*.exe' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '(?i)Splashtop|SOS\s*Lipa' } |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($file) {
         Copy-Item -LiteralPath $file.FullName -Destination $target -Force -ErrorAction Stop
@@ -712,7 +785,8 @@ function Install-Splashtop {
         $previousLength = -1
         $stableChecks = 0
         for ($i = 0; $i -lt 120; $i++) {
-            $file = Get-ChildItem -LiteralPath $downloadPath -Filter '*Splashtop*.exe' -File -ErrorAction SilentlyContinue |
+            $file = Get-ChildItem -LiteralPath $downloadPath -Filter '*.exe' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '(?i)Splashtop|SOS\s*Lipa' } |
                 Where-Object { $_.LastWriteTime -ge $startedAt.AddSeconds(-5) } |
                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if ($file -and $file.Length -gt 0) {
@@ -756,13 +830,28 @@ function Update-SplashtopDownload {
     if (-not $job -or $job.State -eq 'Running') { return }
 
     $result = @(Receive-Job -Job $job -ErrorAction SilentlyContinue)
-    if ($job.State -eq 'Completed' -and $result.Count -gt 0 -and $result[-1].Success) {
-        Say-Ok $result[-1].Message
+    $lastResult = if ($result.Count -gt 0) { $result[$result.Count - 1] } else { $null }
+    $jobSucceeded = $false
+    $jobMessage = ''
+    if ($lastResult) {
+        $successProperty = $lastResult.PSObject.Properties['Success']
+        $messageProperty = $lastResult.PSObject.Properties['Message']
+        if ($successProperty) { $jobSucceeded = [bool]$successProperty.Value }
+        if ($messageProperty) { $jobMessage = [string]$messageProperty.Value }
+    }
+
+    if ($job.State -eq 'Completed' -and $jobSucceeded) {
+        Say-Ok $jobMessage
         $script:InstallOk.Add('Splashtop SOS (Lipa)')
         Log-Action 'Splashtop SOS (Lipa) beschikbaar'
     }
     else {
-        $message = if ($result.Count -gt 0) { $result[-1].Message } else { $job.ChildJobs[0].JobStateInfo.Reason.Message }
+        $message = $jobMessage
+        $childJobs = @($job.ChildJobs)
+        if (-not $message -and $childJobs.Count -gt 0) {
+            $reason = $childJobs[$childJobs.Count - 1].JobStateInfo.Reason
+            if ($reason) { $message = $reason.Message }
+        }
         if (-not $message) { $message = 'Download niet voltooid.' }
         Say-Bad "Splashtop-download niet afgerond: $message"
         $script:InstallFail.Add('Splashtop SOS (Lipa)')
@@ -838,56 +927,219 @@ function Action-Software {
     $script:Done['8'] = $true
 }
 
-function Action-Updates {
-    Write-Section '9  Windows Updates'
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
-        $executionPolicies = Get-ExecutionPolicy -List
-        $managedPolicy = @($executionPolicies | Where-Object {
-            $_.Scope -in @('MachinePolicy', 'UserPolicy') -and $_.ExecutionPolicy -ne 'Undefined'
-        }).Count -gt 0
-        $temporaryBypass = (Get-ExecutionPolicy) -eq 'Restricted' -and -not $managedPolicy
-        if ((Get-ExecutionPolicy) -eq 'Restricted' -and $managedPolicy) {
-            throw 'Execution Policy wordt door groepsbeleid beheerd. Laat de beheerder PSWindowsUpdate toestaan of voer Windows Updates uit via de goedgekeurde beheermethode.'
-        }
+function Get-LipaComCollectionItems {
+    param($Collection)
 
-        $previousProcessPolicy = Get-ExecutionPolicy -Scope Process
+    return @(Get-LipaCollectionItems -Collection $Collection `
+        -CollectionName 'Windows Update-collectie')
+}
+
+function Get-LipaComPendingUpdates {
+    param([Parameter(Mandatory)]$Session)
+
+    $searcher = $Session.CreateUpdateSearcher()
+    $searchResult = $searcher.Search('IsInstalled=0 and IsHidden=0')
+    if ($null -eq $searchResult) {
+        throw 'Windows Update gaf geen zoekresultaat terug.'
+    }
+    try { $searchCode = [int]$searchResult.ResultCode }
+    catch { throw "Windows Update gaf geen geldige zoekstatus terug: $($_.Exception.Message)" }
+    if ($searchCode -notin @(2, 3)) {
+        throw "Windows Update-zoekopdracht gaf resultaatcode $searchCode."
+    }
+    if ($searchCode -eq 3) { Say-Warn 'Windows Update voltooide de zoekopdracht met waarschuwingen.' }
+    if ($null -eq $searchResult.Updates) {
+        throw 'Windows Update gaf geen updatecollectie terug.'
+    }
+    return [pscustomobject]@{
+        Searcher = $searcher
+        Updates = @(Get-LipaComCollectionItems -Collection $searchResult.Updates)
+    }
+}
+
+function Get-LipaUpdateTitle {
+    param($Update, [int]$Index)
+
+    try {
+        $title = [string]$Update.Title
+    }
+    catch {
+        return "Update $Index (titel niet beschikbaar: $($_.Exception.Message))"
+    }
+    if ([string]::IsNullOrWhiteSpace($title)) { return "Update $Index (titel niet beschikbaar)" }
+    return $title
+}
+
+function Invoke-LipaComUpdateInstallation {
+    param(
+        [Parameter(Mandatory)]$Session,
+        [Parameter(Mandatory)][object[]]$Updates
+    )
+
+    $succeeded = 0
+    $index = 0
+    foreach ($update in $Updates) {
+        $index++
+        $title = Get-LipaUpdateTitle -Update $update -Index $index
         try {
-            if ($temporaryBypass) {
-                Say-Info 'Tijdelijk procesbeleid voor PSWindowsUpdate; dit wordt meteen na het laden hersteld.'
-                Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force -ErrorAction Stop
+            if ($null -eq $update) { throw 'De update-invoer is leeg.' }
+            if (-not $update.EulaAccepted) { $update.AcceptEula() }
+
+            $singleUpdate = New-Object -ComObject Microsoft.Update.UpdateColl
+            [void]$singleUpdate.Add($update)
+
+            $downloader = $Session.CreateUpdateDownloader()
+            $downloader.Updates = $singleUpdate
+            $downloadResult = $downloader.Download()
+            if ($null -eq $downloadResult -or [int]$downloadResult.ResultCode -notin @(2, 3)) {
+                $resultCode = if ($downloadResult) { $downloadResult.ResultCode } else { 'geen resultaat' }
+                throw "Download gaf resultaatcode $resultCode."
             }
-            if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
-                Say-Info 'NuGet provider installeren...'; Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Confirm:$false | Out-Null
+            if ([int]$downloadResult.ResultCode -eq 3) {
+                Say-Warn "Download van '$title' voltooide met waarschuwingen."
             }
-            if (-not (Get-Module -ListAvailable -Name PSWindowsUpdate)) {
-                Say-Info 'PSWindowsUpdate installeren...'; Install-Module -Name PSWindowsUpdate -Force -Confirm:$false
+
+            $installer = $Session.CreateUpdateInstaller()
+            $installer.Updates = $singleUpdate
+            $installResult = $installer.Install()
+            if ($null -eq $installResult -or [int]$installResult.ResultCode -notin @(2, 3)) {
+                $resultCode = if ($installResult) { $installResult.ResultCode } else { 'geen resultaat' }
+                throw "Installatie gaf resultaatcode $resultCode."
             }
-            Import-Module PSWindowsUpdate -ErrorAction Stop
+            if ([int]$installResult.ResultCode -eq 3) {
+                Say-Warn "Installatie van '$title' voltooide met waarschuwingen."
+            }
+
+            if ($installResult.RebootRequired) { $script:NeedReboot = $true }
+            $succeeded++
+            Say-Ok "Geïnstalleerd: $title"
         }
-        finally {
-            if ($temporaryBypass) {
-                Set-ExecutionPolicy -ExecutionPolicy $previousProcessPolicy -Scope Process -Force -ErrorAction Stop
-            }
+        catch {
+            Say-Bad "Update mislukt: $title - $($_.Exception.Message)"
         }
     }
-    catch { Say-Bad "PSWindowsUpdate niet beschikbaar: $($_.Exception.Message)"; return }
-    Say-Info 'Zoeken naar updates (kan even duren)...'
-    $updates = @(Get-WindowsUpdate -MicrosoftUpdate -ErrorAction SilentlyContinue)
+    return $succeeded
+}
+
+function Invoke-LipaComWindowsUpdateAction {
+    param([switch]$InstallConfirmed)
+
+    $session = New-Object -ComObject Microsoft.Update.Session
+    $pending = Get-LipaComPendingUpdates -Session $session
+    $updates = @($pending.Updates)
     if ($updates.Count -eq 0) {
         Say-Ok 'Geen updates meer beschikbaar.'
-        $script:PendingUpdateCount = 0; $script:Done['9'] = $true
-        if (-not ($script:RunContext.Actions.Name -contains 'Alle Windows-updates en drivers geinstalleerd')) { Log-Action 'Alle Windows-updates en drivers geinstalleerd' }
+        $script:PendingUpdateCount = 0
+        $script:Done['9'] = $true
+        Log-Action 'Alle Windows-updates en drivers gecontroleerd; geen updates gevonden'
         return
     }
-    Say-Info "$($updates.Count) update(s) gevonden:"
-    $updates | ForEach-Object { Write-Host "     - $(Cut $_.Title 74)" }
-    if (-not (Ask-YesNo 'Alle updates installeren?')) { $script:PendingUpdateCount = $updates.Count; return }
-    Get-WindowsUpdate -MicrosoftUpdate -Install -AcceptAll -IgnoreReboot | Out-Null
-    $script:NeedReboot = $true; $script:PendingUpdateCount = $null
-    Log-Action "Windows-updates geinstalleerd ($($updates.Count)); herstart en herhaal tot er geen meer zijn"
-    Say-Info 'Denk ook aan fabrikant-tools (Lenovo Vantage / HP Image Assistant / Dell Command) en niet-Microsoft software.'
-    $script:Done['9'] = $true
+
+    Say-Info "$($updates.Count) update(s) gevonden via Windows Update:"
+    $index = 0
+    foreach ($update in $updates) {
+        $index++
+        Write-Host "     - $(Cut (Get-LipaUpdateTitle -Update $update -Index $index) 74)"
+    }
+    if (-not $InstallConfirmed -and -not (Ask-YesNo 'Alle updates installeren?')) {
+        $script:PendingUpdateCount = $updates.Count
+        return
+    }
+
+    $succeeded = Invoke-LipaComUpdateInstallation -Session $session -Updates $updates
+    try {
+        $remaining = Get-LipaComPendingUpdates -Session $session
+        $script:PendingUpdateCount = @($remaining.Updates).Count
+    }
+    catch {
+        $script:PendingUpdateCount = $null
+        Say-Warn "Resterende updates konden niet opnieuw worden gecontroleerd: $($_.Exception.Message)"
+    }
+
+    if ($succeeded -gt 0) {
+        Log-Action "$succeeded Windows-update(s) via de native Windows Update-API verwerkt"
+    }
+    if ($script:PendingUpdateCount -eq 0) {
+        $script:Done['9'] = $true
+    }
+    elseif ($null -ne $script:PendingUpdateCount) {
+        $script:Done['9'] = $false
+        Say-Warn "$($script:PendingUpdateCount) update(s) blijven openstaan; voer menu 9 na eventuele herstart opnieuw uit."
+    }
+}
+
+function Action-Updates {
+    Write-Section '9  Windows Updates'
+    $module = Get-Module -ListAvailable -Name PSWindowsUpdate |
+        Select-Object -First 1
+    $updates = @()
+    $psWindowsUpdateReady = $false
+
+    if ($module) {
+        try {
+            Import-Module PSWindowsUpdate -ErrorAction Stop
+            Say-Info 'Zoeken naar updates via PSWindowsUpdate...'
+            $updates = @(Get-WindowsUpdate -MicrosoftUpdate -ErrorAction Stop |
+                Where-Object { $null -ne $_ })
+            $psWindowsUpdateReady = $true
+        }
+        catch {
+            Say-Warn "PSWindowsUpdate kon niet scannen; Windows Update API wordt geprobeerd: $($_.Exception.Message)"
+        }
+    }
+    else {
+        Say-Info 'PSWindowsUpdate is niet geïnstalleerd; de ingebouwde Windows Update API wordt gebruikt.'
+    }
+
+    if ($psWindowsUpdateReady) {
+        if ($updates.Count -eq 0) {
+            Say-Ok 'Geen updates meer beschikbaar.'
+            $script:PendingUpdateCount = 0
+            $script:Done['9'] = $true
+            Log-Action 'Alle Windows-updates en drivers gecontroleerd; geen updates gevonden'
+            return
+        }
+
+        Say-Info "$($updates.Count) update(s) gevonden:"
+        $index = 0
+        foreach ($update in $updates) {
+            $index++
+            Write-Host "     - $(Cut (Get-LipaUpdateTitle -Update $update -Index $index) 74)"
+        }
+        if (-not (Ask-YesNo 'Alle updates installeren?')) {
+            $script:PendingUpdateCount = $updates.Count
+            return
+        }
+
+        try {
+            Get-WindowsUpdate -MicrosoftUpdate -Install -AcceptAll -IgnoreReboot `
+                -Confirm:$false -ErrorAction Stop | Out-Null
+            $script:NeedReboot = $true
+            $script:PendingUpdateCount = $null
+            $script:Done['9'] = $true
+            Log-Action "Windows-updates geïnstalleerd via PSWindowsUpdate ($($updates.Count) gevonden); herstart indien nodig."
+            Say-Info 'Denk ook aan fabrikant-tools (Lenovo Vantage / HP Image Assistant / Dell Command) en niet-Microsoft software.'
+            return
+        }
+        catch {
+            Say-Warn "PSWindowsUpdate kon niet installeren; de ingebouwde Windows Update API wordt geprobeerd: $($_.Exception.Message)"
+            try {
+                Invoke-LipaComWindowsUpdateAction -InstallConfirmed
+                return
+            }
+            catch {
+                Say-Bad "Windows Updates mislukten via beide methoden: $($_.Exception.Message)"
+                return
+            }
+        }
+    }
+
+    try {
+        Invoke-LipaComWindowsUpdateAction
+    }
+    catch {
+        Say-Bad "Windows Update API kon niet worden uitgevoerd: $($_.Exception.Message)"
+    }
 }
 
 # ============================================================================
@@ -1096,12 +1348,24 @@ function Invoke-Verification {
         }
         else {
             try {
-                $res = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0')
-                $titles = for ($i = 0; $i -lt $res.Updates.Count; $i++) { $res.Updates.Item($i).Title }
-                Add-Check 'Updates' 'Openstaande updates' $(if ($res.Updates.Count -eq 0) { 'OK' } else { 'FAIL' }) $(if ($res.Updates.Count) { $titles -join "`n" } else { 'Geen - up-to-date' })
-                if ($res.Updates.Count -eq 0) { $script:PendingUpdateCount = 0 }
+                $session = New-Object -ComObject Microsoft.Update.Session
+                $pending = Get-LipaComPendingUpdates -Session $session
+                $pendingUpdates = @($pending.Updates)
+                $titles = @()
+                $index = 0
+                foreach ($update in $pendingUpdates) {
+                    $index++
+                    $titles += Get-LipaUpdateTitle -Update $update -Index $index
+                }
+                Add-Check 'Updates' 'Openstaande updates' `
+                    $(if ($pendingUpdates.Count -eq 0) { 'OK' } else { 'FAIL' }) `
+                    $(if ($pendingUpdates.Count) { $titles -join "`n" } else { 'Geen - up-to-date' })
+                if ($pendingUpdates.Count -eq 0) { $script:PendingUpdateCount = 0 }
             }
-            catch { Add-Check 'Updates' 'Openstaande updates' 'INFO' 'Kon niet gecontroleerd worden' }
+            catch {
+                Add-Check 'Updates' 'Openstaande updates' 'INFO' `
+                    "Kon niet gecontroleerd worden: $($_.Exception.Message)"
+            }
         }
     }
 
@@ -1140,13 +1404,17 @@ function Invoke-Verification {
     }
 
     Invoke-Safe 'Bureaublad' {
-        $paths = @('C:\Users\Public\Desktop')
-        $cuN = if ($script:CustomerUserResolved) { $script:CustomerUserResolved } else { $CustomerUser }
-        if ($cuN) { $paths += "C:\Users\$cuN\Desktop" }
-        $items = foreach ($p in $paths) { if (Test-Path $p) { Get-ChildItem $p -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' } | ForEach-Object { $_.Name } } }
+        $paths = Get-LipaDesktopPaths
+        $desktopFiles = @(Get-LipaDesktopFiles -DesktopPaths $paths)
+        $items = @($desktopFiles | Where-Object { $_.Name -ne 'desktop.ini' } |
+            ForEach-Object { $_.Name })
         Add-Check 'Bureaublad' "Pictogrammen ($(@($items).Count))" 'INFO' (($items | Sort-Object -Unique) -join ', ')
-        $has = [bool]($items | Where-Object { $_ -match 'Helpdesk|Lipa|SOS' })
-        Add-Check 'Bureaublad' 'Lipa-supportsnelkoppeling (SOS Lipa)' $(if ($has) { 'OK' } else { 'WARN' }) $(if ($has) { 'Aanwezig' } else { 'Niet gevonden (menu 8)' })
+        $sosFile = Find-LipaDesktopFile -DesktopPaths $paths `
+            -FileName ([IO.Path]::GetFileName($SplashtopDesktopName))
+        $has = $null -ne $sosFile
+        $detail = if ($has) { "Aanwezig: $($sosFile.FullName)" } else { 'Niet gevonden op de bureaubladen van huidige, publieke of klantprofielen (menu 8)' }
+        Add-Check 'Bureaublad' 'Lipa-supportsnelkoppeling (SOS Lipa)' `
+            $(if ($has) { 'OK' } else { 'WARN' }) $detail
     }
 }
 

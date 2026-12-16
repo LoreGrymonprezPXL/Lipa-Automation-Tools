@@ -16,7 +16,9 @@ param(
     [switch]$SkipIntake,
     [switch]$SkipBaseline,
     [switch]$SkipWindowsUpdates,
-    [switch]$SkipVendorUpdateScans
+    [switch]$SkipVendorUpdateScans,
+    [string]$ConfigPath,
+    [switch]$UserPhase
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,6 +51,8 @@ $script:EndUserIsAdmin = $false
 $script:IsAuditOnly = $false
 $script:NeedReboot = $false
 $script:UpdateNote = ''
+$script:Config = $null
+$script:ConfigPath = $ConfigPath
 $script:FormFactor = 'Onbekend'
 $script:Edition = 'Onbekend'
 $script:HelpdeskUrl = 'https://www.lipa.be' # Pas aan als Lipa een ander helpdeskadres gebruikt.
@@ -108,6 +112,97 @@ function Read-Default {
         return $Default
     }
     return $answer.Trim()
+}
+
+function Get-ConfigArray {
+    param([string]$Name)
+
+    if (-not $script:Config) { return @() }
+    $value = $script:Config.$Name
+    if ($null -eq $value) { return @() }
+    return @($value)
+}
+
+function Initialize-JsonConfig {
+    $path = $script:ConfigPath
+    if ([string]::IsNullOrWhiteSpace($path) -and $PSScriptRoot) {
+        $candidate = Join-Path $PSScriptRoot 'config.json'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $path = $candidate
+        }
+    }
+
+    $json = $null
+    if ($path) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Configuratiebestand niet gevonden: $path"
+        }
+        $json = Get-Content -LiteralPath $path -Raw -ErrorAction Stop
+        $script:ConfigPath = (Resolve-Path -LiteralPath $path -ErrorAction Stop).Path
+    }
+    elseif (-not $SkipIntake -and -not $UserPhase) {
+        $inputText = Read-Host 'Optioneel config.json-pad of JSON op één regel (Enter = handmatige intake)'
+        if (-not [string]::IsNullOrWhiteSpace($inputText)) {
+            if ($inputText.TrimStart().StartsWith('{')) {
+                $json = $inputText
+                $script:ConfigPath = $null
+            }
+            else {
+                if (-not (Test-Path -LiteralPath $inputText -PathType Leaf)) {
+                    throw "Configuratiebestand niet gevonden: $inputText"
+                }
+                $script:ConfigPath = (Resolve-Path -LiteralPath $inputText -ErrorAction Stop).Path
+                $json = Get-Content -LiteralPath $script:ConfigPath -Raw -ErrorAction Stop
+            }
+        }
+    }
+
+    if (-not $json) { return }
+    try {
+        $script:Config = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+    }
+    catch {
+        throw "Ongeldige JSON-configuratie: $($_.Exception.Message)"
+    }
+    if (-not $script:Config -or $script:Config -isnot [pscustomobject]) {
+        throw 'De JSON-configuratie moet een JSON-object zijn.'
+    }
+
+    foreach ($mapping in @(
+        @{ Config = 'DeviceName'; Script = 'ComputerName' },
+        @{ Config = 'CustomerName'; Script = 'CustomerName' },
+        @{ Config = 'CustomerAbbreviation'; Script = 'CustomerAbbreviation' },
+        @{ Config = 'TicketNumber'; Script = 'TicketNumber' }
+    )) {
+        $value = $script:Config.($mapping.Config)
+        $existingValue = Get-Variable -Scope Script -Name $mapping.Script -ValueOnly
+        if ([string]::IsNullOrWhiteSpace([string]$existingValue) -and
+            -not [string]::IsNullOrWhiteSpace([string]$value)) {
+            Set-Variable -Scope Script -Name $mapping.Script -Value ([string]$value)
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:Config.CustomerUser)) {
+        $script:EndUser = [string]$script:Config.CustomerUser
+    }
+    if (-not $script:ModulesWereProvided) {
+        $configuredModules = @()
+        if ($script:Config.InstallOffice -eq $true) { $configuredModules += '2' }
+        if (@(Get-ConfigArray 'AppsToInstall').Count -gt 0 -or
+            $script:Config.InstallTrendMicro -eq $true) { $configuredModules += '1' }
+        if ($configuredModules.Count -gt 0) {
+            $script:RequestedModules = @($configuredModules | Select-Object -Unique)
+            $script:ModulesWereProvided = $true
+        }
+    }
+    if ($script:Config.Notes) {
+        Add-Action 'Notities uit JSON-configuratie' @([string]$script:Config.Notes)
+    }
+    if ($script:Config.CustomerPassword -or $script:Config.AdminPassword) {
+        Add-Warning 'De JSON-configuratie bevat accountwachtwoorden; bescherm het bestand en verwijder het na de provisioning indien het niet langer nodig is.'
+    }
+    Write-Status "JSON-configuratie geladen$(
+        if ($script:ConfigPath) { " uit $script:ConfigPath" } else { ' uit ingevoerde JSON' }
+    )." 'OK'
 }
 
 function Read-YesNo {
@@ -176,6 +271,26 @@ function New-SecureRandomPassword {
 function Get-AccountPassword {
     param([string]$Account)
 
+    $configuredPassword = if ($Account -ieq 'Clientadmin') {
+        $script:Config.AdminPassword
+    }
+    elseif ($script:EndUser -and $Account -ieq $script:EndUser) {
+        $script:Config.CustomerPassword
+    }
+    else {
+        $null
+    }
+    if (-not [string]::IsNullOrEmpty([string]$configuredPassword)) {
+        if ([string]$configuredPassword -notmatch '^.{10,}$') {
+            throw "Het geconfigureerde wachtwoord voor $Account moet minstens 10 tekens bevatten."
+        }
+        return [pscustomobject]@{
+            Secure = ConvertTo-SecureString ([string]$configuredPassword) -AsPlainText -Force
+            Plain  = [string]$configuredPassword
+            Generated = $false
+        }
+    }
+
     while ($true) {
         $generated = New-SecureRandomPassword
         $answer = Read-Host "Wachtwoord voor ${Account}: Enter = gegenereerd, of typ een eigen wachtwoord"
@@ -184,6 +299,7 @@ function Get-AccountPassword {
             return [pscustomobject]@{
                 Secure = ConvertTo-SecureString $generated -AsPlainText -Force
                 Plain  = $generated
+                Generated = $true
             }
         }
 
@@ -199,6 +315,7 @@ function Get-AccountPassword {
         return [pscustomobject]@{
             Secure = ConvertTo-SecureString $answer -AsPlainText -Force
             Plain  = $answer
+            Generated = $false
         }
     }
 }
@@ -341,7 +458,10 @@ function Read-Intake {
         }
     }
 
-    $createUser = if ($SkipIntake) {
+    $createUser = if ($script:EndUser) {
+        $true
+    }
+    elseif ($SkipIntake) {
         $false
     }
     else {
@@ -349,17 +469,27 @@ function Read-Intake {
     }
 
     if ($createUser) {
-        while ($true) {
-            $user = (Read-Host 'Voornaam/gebruikersnaam lokale eindgebruiker').Trim()
-            if ($user -match '^[A-Za-z0-9._-]{1,20}$' -and $user -ine 'Clientadmin') {
-                $script:EndUser = $user
-                break
+        if (-not $script:EndUser) {
+            while ($true) {
+                $user = (Read-Host 'Voornaam/gebruikersnaam lokale eindgebruiker').Trim()
+                if ($user -match '^[A-Za-z0-9._-]{1,20}$' -and $user -ine 'Clientadmin') {
+                    $script:EndUser = $user
+                    break
+                }
+                Write-Status 'Ongeldige gebruikersnaam; Clientadmin is gereserveerd.' 'WARN'
             }
-            Write-Status 'Ongeldige gebruikersnaam; Clientadmin is gereserveerd.' 'WARN'
         }
-
-        $rights = (Read-Host 'Rechten: [S] Standaardgebruiker (standaard) of [A] Administrator [S]').Trim()
-        $script:EndUserIsAdmin = $rights -match '^(a|admin|administrator)$'
+        if ($script:EndUser -notmatch '^[A-Za-z0-9._-]{1,20}$' -or
+            $script:EndUser -ieq 'Clientadmin') {
+            throw 'Ongeldige CustomerUser in JSON-configuratie.'
+        }
+        if ($script:Config.CustomerRole) {
+            $script:EndUserIsAdmin = ([string]$script:Config.CustomerRole) -match '^(a|admin|administrator)$'
+        }
+        elseif (-not $script:Config.CustomerUser) {
+            $rights = (Read-Host 'Rechten: [S] Standaardgebruiker (standaard) of [A] Administrator [S]').Trim()
+            $script:EndUserIsAdmin = $rights -match '^(a|admin|administrator)$'
+        }
     }
 
     if ($script:ModulesWereProvided) {
@@ -457,6 +587,14 @@ function Set-OneLocalAccount {
     }
 }
 
+function Test-LocalEndUserAccount {
+    if (-not $script:EndUser -or
+        -not (Get-Command Get-LocalUser -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    return [bool](Get-LocalUser -Name $script:EndUser -ErrorAction SilentlyContinue)
+}
+
 function Set-LocalAccounts {
     if (-not (Get-Command Get-LocalUser -ErrorAction SilentlyContinue)) {
         throw 'De LocalAccounts-module ontbreekt. Start 64-bit PowerShell als administrator.'
@@ -464,9 +602,11 @@ function Set-LocalAccounts {
 
     $adminPassword = Get-AccountPassword 'Clientadmin'
     Set-OneLocalAccount 'Clientadmin' $adminPassword.Secure $true $true
+    if ($adminPassword.Generated) {
+        Write-Host "Eenmalig gegenereerd Clientadmin-wachtwoord (bewaar veilig): $($adminPassword.Plain)" -ForegroundColor Yellow
+    }
     $script:Credentials.Add([pscustomobject]@{
         User = 'Clientadmin'
-        Password = $adminPassword.Plain
     })
     Add-Action 'Lokaal beheerdersaccount ingesteld' @(
         'Clientadmin is actief en het wachtwoord verloopt niet.'
@@ -475,9 +615,11 @@ function Set-LocalAccounts {
     if ($script:EndUser) {
         $userPassword = Get-AccountPassword $script:EndUser
         Set-OneLocalAccount $script:EndUser $userPassword.Secure $script:EndUserIsAdmin $false
+        if ($userPassword.Generated) {
+            Write-Host "Eenmalig gegenereerd wachtwoord voor $($script:EndUser) (bewaar veilig): $($userPassword.Plain)" -ForegroundColor Yellow
+        }
         $script:Credentials.Add([pscustomobject]@{
             User = $script:EndUser
-            Password = $userPassword.Plain
         })
         $role = if ($script:EndUserIsAdmin) { 'Administrator' } else { 'Standaardgebruiker' }
         Add-Action 'Lokale eindgebruiker ingesteld' @("$($script:EndUser): $role.")
@@ -533,9 +675,226 @@ function Set-PasswordPolicy {
     return $true
 }
 
+function New-UpdateReservePartition {
+    Invoke-DeployStep 'Update-reservepartitie controleren' {
+        $systemDrive = Get-Volume -DriveLetter C -ErrorAction Stop
+        if ($systemDrive.SizeRemaining -le 100GB) {
+            Add-Action 'Update-reservepartitie overgeslagen' @(
+                'C: heeft niet meer dan 100 GB vrije ruimte.'
+            )
+            return $true
+        }
+
+        $systemPartition = Get-Partition -DriveLetter C -ErrorAction Stop
+        $disk = Get-Disk -Number $systemPartition.DiskNumber -ErrorAction Stop
+        if ($disk.IsReadOnly -or $disk.IsOffline -or $disk.PartitionStyle -eq 'RAW') {
+            Add-Action 'Update-reservepartitie overgeslagen' @(
+                'De systeemschijf is niet beschikbaar voor een veilige partitie-aanpassing.'
+            )
+            return $true
+        }
+        if (@(Get-Volume -ErrorAction SilentlyContinue |
+                Where-Object { $_.FileSystemLabel -in @('UpdateReserve', 'RecoveryBuffer') }).Count -gt 0) {
+            Add-Action 'Update-reservepartitie gecontroleerd' @(
+                'Er bestaat al een verborgen partitie van minimaal 14 GB.'
+            )
+            return $true
+        }
+
+        $bitLockerActive = $false
+        if (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue) {
+            $volume = Get-BitLockerVolume -MountPoint 'C:' -ErrorAction Stop
+            $bitLockerActive = $volume.VolumeStatus -ne 'FullyDecrypted' -or
+                $volume.ProtectionStatus -eq 'On'
+        }
+        else {
+            $manageBde = Join-Path $env:SystemRoot 'System32\manage-bde.exe'
+            if (-not (Test-Path -LiteralPath $manageBde)) {
+                Add-Warning 'BitLocker-status kan niet worden vastgesteld; partitie-aanpassing uit veiligheid overgeslagen.'
+                return $true
+            }
+            $status = & $manageBde -status C: 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) {
+                Add-Warning 'BitLocker-statuscontrole is mislukt; partitie-aanpassing uit veiligheid overgeslagen.'
+                return $true
+            }
+            $knownStatus = $status -match '(?i)Fully Encrypted|Fully Decrypted|Encryption in Progress|Protection Status:\s*Protection (On|Off)|Volledig versleuteld|Volledig ontsleuteld|Beveiligingsstatus:\s*Beveiliging (aan|uit)'
+            if (-not $knownStatus) {
+                Add-Warning 'BitLocker-status is niet herkenbaar; partitie-aanpassing uit veiligheid overgeslagen.'
+                return $true
+            }
+            $bitLockerActive = $status -match '(?i)Fully Encrypted|Encryption in Progress|Protection Status:\s*Protection On|Volledig versleuteld|Beveiligingsstatus:\s*Beveiliging aan'
+        }
+        if ($bitLockerActive) {
+            Add-Action 'Update-reservepartitie overgeslagen' @(
+                'BitLocker is actief; de systeempartitie is niet aangepast.'
+            )
+            return $true
+        }
+
+        $partition = Get-Partition -DriveLetter C -ErrorAction Stop
+        $supported = Get-PartitionSupportedSize -DriveLetter C -ErrorAction Stop
+        $targetSize = $partition.Size - 15GB
+        if ($targetSize -lt $supported.SizeMin) {
+            Add-Action 'Update-reservepartitie overgeslagen' @(
+                'De systeempartitie kan niet veilig met 15 GB worden verkleind.'
+            )
+            return $true
+        }
+
+        $reserve = $null
+        $shrunk = $false
+        try {
+            Resize-Partition -DriveLetter C -Size $targetSize -ErrorAction Stop
+            $shrunk = $true
+            $reserve = New-Partition -DiskNumber $disk.Number -Size 15GB `
+                -IsHidden -NoDefaultDriveLetter -ErrorAction Stop
+            Format-Volume -Partition $reserve -FileSystem NTFS `
+                -NewFileSystemLabel 'UpdateReserve' -Confirm:$false `
+                -ErrorAction Stop | Out-Null
+        }
+        catch {
+            if ($reserve) {
+                try {
+                    Remove-Partition -InputObject $reserve -Confirm:$false -ErrorAction Stop
+                }
+                catch {
+                    Add-Warning "Onvolledige reservepartitie kon niet worden verwijderd: $($_.Exception.Message)"
+                }
+            }
+            if ($shrunk) {
+                try {
+                    $currentSupported = Get-PartitionSupportedSize -DriveLetter C -ErrorAction Stop
+                    Resize-Partition -DriveLetter C -Size $currentSupported.SizeMax -ErrorAction Stop
+                }
+                catch {
+                    Add-Warning "C: kon na mislukte partitie-aanmaak niet automatisch worden uitgebreid: $($_.Exception.Message)"
+                }
+            }
+            throw
+        }
+
+        Add-Action 'Update-reservepartitie aangemaakt' @(
+            '15 GB NTFS-partitie zonder stationsletter aangemaakt; label UpdateReserve.'
+        )
+        return $true
+    } | Out-Null
+}
+
+function Register-UserPhaseTask {
+    if (-not $script:EndUser) { return }
+
+    $directory = Join-Path $env:ProgramData 'LipaICT'
+    $scriptPath = Join-Path $directory 'Lipa-Deploy.ps1'
+    $userConfigPath = Join-Path $directory 'Lipa-UserPhase.json'
+    New-Item -Path $directory -ItemType Directory -Force -ErrorAction Stop | Out-Null
+
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath -PathType Leaf)) {
+        Copy-Item -LiteralPath $PSCommandPath -Destination $scriptPath -Force -ErrorAction Stop
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($script:OriginalScriptText)) {
+        Set-Content -LiteralPath $scriptPath -Value $script:OriginalScriptText `
+            -Encoding UTF8 -ErrorAction Stop
+    }
+    else {
+        throw 'Het scriptpad voor de latere klantfase kon niet worden vastgesteld.'
+    }
+
+    $safeConfig = [ordered]@{
+        InstallBasicSoftware = ($script:SelectedModules -contains '1')
+        InstallOffice = ($script:SelectedModules -contains '2' -or
+            $script:Config.InstallOffice -eq $true)
+        OfficeEdition = $script:Config.OfficeEdition
+        Language = $script:Config.Language
+        AppsToInstall = @(Get-ConfigArray 'AppsToInstall')
+        AppsToSkip = @(Get-ConfigArray 'AppsToSkip')
+        InstallTrendMicro = ($script:Config.InstallTrendMicro -eq $true)
+    }
+    $safeConfig | ConvertTo-Json -Depth 5 |
+        Set-Content -LiteralPath $userConfigPath -Encoding UTF8 -ErrorAction Stop
+
+    & icacls.exe $directory '/inheritance:r' '/grant:r' `
+        '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' `
+        '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Machtigingen op $directory konden niet veilig worden ingesteld (icacls exitcode $LASTEXITCODE)."
+    }
+
+    $account = Get-LocalUser -Name $script:EndUser -ErrorAction Stop
+    $sid = $account.SID.Value
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $sid
+    $hostPath = (Get-Process -Id $PID).Path
+    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -UserPhase -ConfigPath "{1}"' -f `
+        $scriptPath, $userConfigPath
+    $action = New-ScheduledTaskAction -Execute $hostPath -Argument $arguments
+    $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName 'Lipa-Endpoint-UserPhase' -Action $action `
+        -Trigger $trigger -Principal $principal -Force -ErrorAction Stop | Out-Null
+    Add-Action 'Klantprofiel-fase ingepland' @(
+        'Start eenmalig na interactieve aanmelding van de klant; er worden geen wachtwoorden voor AutoLogon opgeslagen.'
+    )
+}
+
+function Set-UserProfileConfiguration {
+    $configured = Invoke-DeployStep 'Klantprofiel en bureaublad configureren' {
+        $userDesktop = [Environment]::GetFolderPath('Desktop')
+        $publicDesktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+        $patterns = @(
+            '*Xbox*.lnk', '*McAfee*.lnk', '*Norton*.lnk', '*WildTangent*.lnk',
+            '*TikTok*.lnk', '*Disney*.lnk', '*Spotify*.lnk', '*Candy Crush*.lnk',
+            '*Solitaire*.lnk'
+        )
+        foreach ($desktop in @($publicDesktop, $userDesktop) | Select-Object -Unique) {
+            if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) { continue }
+            foreach ($pattern in $patterns) {
+                Get-ChildItem -LiteralPath $desktop -Filter $pattern -File `
+                    -ErrorAction SilentlyContinue |
+                    Remove-Item -Force -ErrorAction Stop
+            }
+        }
+
+        if (-not $userDesktop) { $userDesktop = Join-Path $env:USERPROFILE 'Desktop' }
+        New-Item -Path $userDesktop -ItemType Directory -Force -ErrorAction Stop | Out-Null
+        $shortcut = Join-Path $userDesktop 'Helpdesk Lipa ICT.url'
+        Set-Content -LiteralPath $shortcut `
+            -Value "[InternetShortcut]`r`nURL=$script:HelpdeskUrl" `
+            -Encoding ASCII -ErrorAction Stop
+
+        $advanced = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+        New-Item -Path $advanced -Force -ErrorAction Stop | Out-Null
+        Set-ItemProperty -Path $advanced -Name TaskbarDa -Value 0 -Type DWord -Force -ErrorAction Stop
+        Set-ItemProperty -Path $advanced -Name TaskbarMn -Value 0 -Type DWord -Force -ErrorAction Stop
+        Set-ItemProperty -Path $advanced -Name ShowCopilotButton -Value 0 -Type DWord -Force -ErrorAction Stop
+        Set-ItemProperty -Path $advanced -Name SearchboxTaskbarMode -Value 1 -Type DWord -Force -ErrorAction Stop
+        Add-Action 'Klantprofiel ingesteld' @(
+            'Bureaubladsnelkoppelingen opgeschoond, Helpdesk Lipa ICT toegevoegd en Windows-taakbalk ingesteld.'
+        )
+        return $true
+    }
+    if (-not $configured) {
+        throw 'De klantprofielconfiguratie is niet voltooid; de geplande taak blijft beschikbaar voor een nieuwe poging.'
+    }
+
+    if ($script:Config.InstallOffice -eq $true) { Install-Office365 }
+    if ($script:Config.InstallBasicSoftware -eq $true -or
+        @(Get-ConfigArray 'AppsToInstall').Count -gt 0) {
+        Install-BasicSoftware
+    }
+
+    Unregister-ScheduledTask -TaskName 'Lipa-Endpoint-UserPhase' `
+        -Confirm:$false -ErrorAction SilentlyContinue
+}
+
 function Set-SystemBaseline {
     Invoke-DeployStep 'Lokale accounts instellen' {
         Set-LocalAccounts
+        return $true
+    } | Out-Null
+
+    New-UpdateReservePartition
+
+    Invoke-DeployStep 'Fabrikantsoftware installeren' {
+        Install-VendorProvisioningTools
         return $true
     } | Out-Null
 
@@ -624,6 +983,10 @@ function Set-SystemBaseline {
         }
         return $true
     } | Out-Null
+
+    Invoke-DeployStep 'Consumenten-bloatware opruimen' {
+        Remove-CuratedBloatware
+    } | Out-Null
 }
 
 function Install-WingetPackage {
@@ -653,26 +1016,58 @@ function Install-BasicSoftware {
     $packages = @(
         @{ Id = 'Google.Chrome'; Name = 'Google Chrome' },
         @{ Id = 'Mozilla.Firefox'; Name = 'Mozilla Firefox' },
-        @{ Id = 'Adobe.Acrobat.Reader.64-bit'; Name = 'Adobe Acrobat Reader DC' }
+        @{ Id = 'Adobe.Acrobat.Reader.64-bit'; Name = 'Adobe Acrobat Reader DC' },
+        @{ Id = 'Foxit.FoxitReader'; Name = 'Foxit Reader' },
+        @{ Id = '7zip.7zip'; Name = '7-Zip' },
+        @{ Id = 'VideoLAN.VLC'; Name = 'VLC' }
     )
 
-    foreach ($package in $packages) {
+    $skip = @(Get-ConfigArray 'AppsToSkip' | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+    $configuredInstall = @(Get-ConfigArray 'AppsToInstall')
+    if ($configuredInstall.Count -gt 0) {
+        $selectedPackages = @($packages | Where-Object {
+            $configuredInstall -contains $_.Id -or
+            $configuredInstall -contains $_.Name -or
+            $configuredInstall -contains ($_.Name -replace '\s+', '')
+        })
+        $unknown = @($configuredInstall | Where-Object {
+            $requested = ([string]$_).Trim().ToLowerInvariant()
+            @($packages | Where-Object {
+                $_.Id.ToLowerInvariant() -eq $requested -or
+                $_.Name.ToLowerInvariant() -eq $requested -or
+                ($_.Name -replace '\s+', '').ToLowerInvariant() -eq $requested
+            }).Count -eq 0
+        })
+        foreach ($app in $unknown) {
+            Add-Warning "Onbekende AppsToInstall-waarde '$app' is overgeslagen."
+        }
+    }
+    else {
+        $selectedPackages = @($packages | Select-Object -First 3)
+        foreach ($package in @($packages | Select-Object -Skip 3)) {
+            if ($skip -notcontains $package.Name.ToLowerInvariant() -and
+                $skip -notcontains $package.Id.ToLowerInvariant() -and
+                $skip -notcontains ($package.Name -replace '\s+', '').ToLowerInvariant() -and
+                (Read-YesNo "$($package.Name) ook installeren?" $false)) {
+                $selectedPackages += $package
+            }
+        }
+    }
+
+    foreach ($package in $selectedPackages) {
+        $normalizedName = $package.Name.ToLowerInvariant()
+        if ($skip -contains $normalizedName -or
+            $skip -contains $package.Id.ToLowerInvariant() -or
+            $skip -contains ($package.Name -replace '\s+', '').ToLowerInvariant()) {
+            continue
+        }
         Invoke-DeployStep "$($package.Name) installeren" {
             return (Install-WingetPackage $package.Id $package.Name)
         } | Out-Null
     }
 
-    $optional = @(
-        @{ Id = 'Foxit.FoxitReader'; Name = 'Foxit Reader' },
-        @{ Id = '7zip.7zip'; Name = '7-Zip' },
-        @{ Id = 'VideoLAN.VLC'; Name = 'VLC' }
-    )
-    foreach ($package in $optional) {
-        if (Read-YesNo "$($package.Name) ook installeren?" $false) {
-            Invoke-DeployStep "$($package.Name) installeren" {
-                return (Install-WingetPackage $package.Id $package.Name)
-            } | Out-Null
-        }
+    if ($script:Config.InstallTrendMicro -eq $true) {
+        Add-Warning 'InstallTrendMicro is actief, maar er is geen veilige generieke winget-pakket-ID voor de klanttenant; installeer de door de klant goedgekeurde Trend Micro-agent.'
     }
 }
 
@@ -703,17 +1098,37 @@ function Install-Office365 {
                 throw "Handtekening van Office Setup is niet geldig: $($signature.Status)."
             }
 
-            $xml = @'
+            $officeEdition = 'O365BusinessRetail'
+            if ($script:Config.OfficeEdition) {
+                $edition = ([string]$script:Config.OfficeEdition).Trim()
+                if ($edition -match '^(?i:Business|O365BusinessRetail)$') {
+                    $officeEdition = 'O365BusinessRetail'
+                }
+                elseif ($edition -match '^(?i:ProPlus|Professional|O365ProPlusRetail)$') {
+                    $officeEdition = 'O365ProPlusRetail'
+                }
+                else {
+                    throw "Ongeldige OfficeEdition '$edition'. Gebruik O365BusinessRetail of O365ProPlusRetail."
+                }
+            }
+            $language = 'nl-nl'
+            if ($script:Config.Language) {
+                $language = ([string]$script:Config.Language).Trim().ToLowerInvariant()
+                if ($language -notmatch '^[a-z]{2,3}-[a-z]{2,4}$') {
+                    throw "Ongeldige Language-waarde '$language'. Gebruik bijvoorbeeld nl-nl of en-us."
+                }
+            }
+            $xml = @"
 <Configuration>
   <Add OfficeClientEdition="64" Channel="Current">
-    <Product ID="O365BusinessRetail">
-      <Language ID="nl-nl" />
+    <Product ID="$officeEdition">
+      <Language ID="$language" />
     </Product>
   </Add>
   <Display Level="None" AcceptEULA="TRUE" />
   <Property Name="AUTOACTIVATE" Value="1" />
 </Configuration>
-'@
+"@
             Set-Content -LiteralPath $config -Value $xml -Encoding UTF8
             $process = Start-Process -FilePath $setup `
                 -ArgumentList @('/configure', "`"$config`"") -Wait -PassThru
@@ -723,7 +1138,7 @@ function Install-Office365 {
             }
 
             Add-Action 'Microsoft 365 Apps geïnstalleerd' @(
-                'O365BusinessRetail, 64-bit, Current-kanaal, taal nl-nl.'
+                "$officeEdition, 64-bit, Current-kanaal, taal $language."
             )
             return $true
         }
@@ -766,7 +1181,9 @@ function Remove-CuratedBloatware {
     $patterns = @(
         '*CandyCrush*', '*BubbleWitch*', '*FarmVille*',
         '*MarchofEmpires*', '*TikTok*', '*Disney*',
-        '*McAfee*', '*WildTangent*'
+        '*McAfee*', '*Norton*', '*WildTangent*', '*Spotify*',
+        '*Solitaire*', '*XboxGamingOverlay*', '*XboxGameOverlay*',
+        '*XboxSpeechToTextOverlay*'
     )
     $removed = New-Object 'System.Collections.Generic.List[string]'
 
@@ -946,6 +1363,51 @@ function Start-VendorUpdateTools {
                 Add-Warning "HP Support Assistant kon niet starten: $($_.Exception.Message)"
             }
         }
+    }
+}
+
+function Install-VendorProvisioningTools {
+    $system = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+    $manufacturer = ([string]$system.Manufacturer).Trim()
+    $model = [string]$system.Model
+    if ($manufacturer -match '(?i)HP|Hewlett.?Packard') {
+        Install-WingetPackage '9WZDNCRFHVN5' 'HP Support Assistant' | Out-Null
+        if (Read-YesNo 'HP Image Assistant ook installeren voor driveranalyse?' $false) {
+            Install-WingetPackage 'HP.ImageAssistant' 'HP Image Assistant' | Out-Null
+        }
+        if (Read-YesNo 'HP Client Management Script Library installeren?' $false) {
+            Invoke-DeployStep 'HP Client Management Script Library installeren' {
+                if (-not (Get-Command Install-Module -ErrorAction SilentlyContinue)) {
+                    throw 'PowerShellGet/Install-Module ontbreekt.'
+                }
+                Install-Module -Name HPCMSL -Repository PSGallery -Scope AllUsers `
+                    -Force -Confirm:$false -ErrorAction Stop
+                Add-Action 'HP Client Management Script Library geïnstalleerd' @(
+                    'HPCMSL geïnstalleerd vanuit PowerShell Gallery.'
+                )
+                return $true
+            } | Out-Null
+        }
+    }
+    elseif ($manufacturer -match '(?i)Lenovo') {
+        if ($model -match '(?i)ThinkPad|ThinkCentre|ThinkBook') {
+            Install-WingetPackage '9NR5B8GVVM13' 'Lenovo Commercial Vantage' | Out-Null
+        }
+        elseif ($model -match '(?i)IdeaPad|IdeaCentre|Yoga|Legion') {
+            Install-WingetPackage '9WZDNCRFJ4MV' 'Lenovo Vantage' | Out-Null
+        }
+        else {
+            Add-Warning "Lenovo-model '$model' is niet als zakelijk of consumententoestel herkend; Vantage-installatie overgeslagen."
+        }
+        Install-WingetPackage 'Lenovo.SystemUpdate' 'Lenovo System Update' | Out-Null
+    }
+    elseif ($manufacturer -match '(?i)Dell') {
+        Install-WingetPackage 'Dell.CommandUpdate' 'Dell Command | Update' | Out-Null
+    }
+    else {
+        Add-Action 'Vendor-tools overgeslagen' @(
+            "Geen ondersteunde fabrikant herkend ('$manufacturer')."
+        )
     }
 }
 
@@ -1229,7 +1691,7 @@ function New-TicketOutput {
 
     $internalItems = New-Object 'System.Collections.Generic.List[object]'
     $credentialDetails = @($script:Credentials | ForEach-Object {
-        "$($_.User) -> $($_.Password)"
+        "$($_.User) -> account ingesteld; wachtwoord niet opgenomen in dit rapport."
     })
     if ($credentialDetails.Count -eq 0) {
         $credentialDetails = @('Geen lokale accounts aangemaakt.')
@@ -1301,8 +1763,26 @@ function Invoke-Deployment {
     if (-not $script:IsAuditOnly) {
         Invoke-ConfiguredBaseline
 
-        if ($script:SelectedModules -contains '1') { Install-BasicSoftware }
-        if ($script:SelectedModules -contains '2') { Install-Office365 }
+        if ($script:SelectedModules -contains '1') {
+            if (Test-LocalEndUserAccount) {
+                Add-Action 'Per-gebruiker-apps uitgesteld' @(
+                    'Installatie start bij de eerstvolgende aanmelding van het klantaccount.'
+                )
+            }
+            else {
+                Install-BasicSoftware
+            }
+        }
+        if ($script:SelectedModules -contains '2') {
+            if (Test-LocalEndUserAccount) {
+                Add-Action 'Microsoft 365-installatie uitgesteld' @(
+                    'Installatie start bij de eerstvolgende aanmelding van het klantaccount.'
+                )
+            }
+            else {
+                Install-Office365
+            }
+        }
         if ($script:SelectedModules -contains '3') { Install-EidSoftware }
         if ($script:SelectedModules -contains '4') {
             Invoke-DeployStep 'Geselecteerde bloatware verwijderen' {
@@ -1312,6 +1792,13 @@ function Invoke-Deployment {
         if ($script:SelectedModules -contains '5') { Invoke-VpnPreparation }
 
         Invoke-ConfiguredUpdates
+
+        if (Test-LocalEndUserAccount) {
+            Invoke-DeployStep 'Klantfase na aanmelding inplannen' {
+                Register-UserPhaseTask
+                return $true
+            } | Out-Null
+        }
     }
     else {
         Add-Action 'Alleen audit uitgevoerd' @(
@@ -1446,7 +1933,7 @@ function Show-DeployDashboard {
     if ($SkipIntake) {
         Write-Host 'Intake overgeslagen: huidige toestelnaam behouden; geen lokaal account of modules tenzij expliciet gekozen.' -ForegroundColor Yellow
     }
-    Write-Host 'M365-aanmelding en SOS Lipa rond je af in de eindgebruikerssessie.' -ForegroundColor Yellow
+    Write-Host 'De klantprofiel-fase start bij de eerstvolgende interactieve aanmelding van de lokale klantgebruiker.' -ForegroundColor Yellow
     Write-Host ''
 }
 
@@ -1477,8 +1964,26 @@ function Invoke-DashboardAction {
             }
             if (-not (Confirm-DeployChanges 'de geselecteerde softwaremodules')) { return }
 
-            if ($softwareModules -contains '1') { Install-BasicSoftware }
-            if ($softwareModules -contains '2') { Install-Office365 }
+            if ($softwareModules -contains '1') {
+                if (Test-LocalEndUserAccount) {
+                    Add-Action 'Per-gebruiker-apps uitgesteld' @(
+                        'Installatie start bij de eerstvolgende aanmelding van het klantaccount.'
+                    )
+                }
+                else {
+                    Install-BasicSoftware
+                }
+            }
+            if ($softwareModules -contains '2') {
+                if (Test-LocalEndUserAccount) {
+                    Add-Action 'Microsoft 365-installatie uitgesteld' @(
+                        'Installatie start bij de eerstvolgende aanmelding van het klantaccount.'
+                    )
+                }
+                else {
+                    Install-Office365
+                }
+            }
             if ($softwareModules -contains '3') { Install-EidSoftware }
             if ($softwareModules -contains '4') {
                 Invoke-DeployStep 'Geselecteerde bloatware verwijderen' {
@@ -1486,6 +1991,12 @@ function Invoke-DashboardAction {
                 } | Out-Null
             }
             if ($softwareModules -contains '5') { Invoke-VpnPreparation }
+            if (Test-LocalEndUserAccount) {
+                Invoke-DeployStep 'Klantfase na aanmelding inplannen' {
+                    Register-UserPhaseTask
+                    return $true
+                } | Out-Null
+            }
             [void](Get-HardwareInventory)
         }
         '3' {
@@ -1529,11 +2040,19 @@ function Invoke-DashboardAction {
 }
 
 try {
+    if ($UserPhase) {
+        Initialize-JsonConfig
+        Set-UserProfileConfiguration
+        Write-Status 'Klantprofiel-fase voltooid.' 'OK'
+        exit
+    }
+
     if (-not (Test-Administrator)) {
         Write-Status 'Administratorrechten zijn vereist; er wordt om elevation gevraagd.' 'WARN'
         if (Start-ElevatedCopy) { exit }
     }
 
+    Initialize-JsonConfig
     Write-Host 'Lipa ICT - Windows toestel klaarzetten' -ForegroundColor Cyan
     $intakeReady = $false
 
@@ -1556,6 +2075,10 @@ try {
                 if (-not $intakeReady) {
                     $profile = Get-DeviceProfile
                     Write-Host "Detectie: $($profile.OS.Caption), editie $script:Edition, toesteltype $script:FormFactor"
+                    if ($script:Config.WindowsEdition -and
+                        ([string]$script:Config.WindowsEdition -notmatch [regex]::Escape($script:Edition))) {
+                        Add-Warning "WindowsEdition is een gewenste configuratiewaarde; dit script wijzigt de Windows-editie niet (huidig: $script:Edition)."
+                    }
                     Read-Intake $profile
                     $intakeReady = $true
                     if ($script:IsAuditOnly) {

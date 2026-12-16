@@ -18,6 +18,71 @@ Assert-True (-not (Test-LipaHostname -Name 'LIPA-PC01-' -MaxLength 15)) 'Een hos
 Assert-True (-not (Test-LipaHostname -Name '12345' -MaxLength 15)) 'Een volledig numerieke hostname werd aanvaard.'
 Assert-True (-not (Test-LipaHostname -Name 'TOO-LONG-HOSTNAME' -MaxLength 15)) 'Een te lange hostname werd aanvaard.'
 
+$emptyCollection = [pscustomobject]@{ Count = 0; Values = @() }
+$emptyCollection | Add-Member -MemberType ScriptMethod -Name Item -Value {
+    param([int]$Index)
+    throw "Index $Index buiten bereik"
+}
+Assert-True (@(Get-LipaCollectionItems -Collection $null).Count -eq 0) 'Een null-collectie werd niet veilig verwerkt.'
+Assert-True (@(Get-LipaCollectionItems -Collection $emptyCollection).Count -eq 0) 'Een lege collectie werd niet veilig verwerkt.'
+
+$shrinkingCollection = [pscustomobject]@{ Count = 2; Values = @('Update A', 'Update B') }
+$shrinkingCollection | Add-Member -MemberType ScriptMethod -Name Item -Value {
+    param([int]$Index)
+    $this.Count = 1
+    return $this.Values[$Index]
+}
+$shrinkingItems = @(Get-LipaCollectionItems -Collection $shrinkingCollection)
+Assert-True ($shrinkingItems.Count -eq 1 -and $shrinkingItems[0] -eq 'Update A') `
+    'Een collectie die tijdens het lezen kleiner werd veroorzaakte een indexfout.'
+
+$invalidCollection = [pscustomobject]@{ Count = 1 }
+$invalidCollection | Add-Member -MemberType ScriptMethod -Name Item -Value {
+    param([int]$Index)
+    throw "Index $Index buiten bereik"
+}
+$invalidCollectionReported = $false
+try {
+    Get-LipaCollectionItems -Collection $invalidCollection -CollectionName 'testcollectie' | Out-Null
+}
+catch {
+    $invalidCollectionReported = $_.Exception.Message -match 'Index 0 van testcollectie'
+}
+Assert-True $invalidCollectionReported 'Een ongeldige collectie-index werd niet expliciet gemeld.'
+
+$nullCountCollection = [pscustomobject]@{ Count = $null }
+$nullCountReported = $false
+try {
+    Get-LipaCollectionItems -Collection $nullCountCollection | Out-Null
+}
+catch {
+    $nullCountReported = $_.Exception.Message -match 'Count is null'
+}
+Assert-True $nullCountReported 'Een collectie met een null Count werd als lege lijst behandeld.'
+
+$desktopTestRoot = Join-Path ([IO.Path]::GetTempPath()) (
+    'Lipa-Desktop-Test-' + [guid]::NewGuid().ToString('N')
+)
+$firstDesktop = Join-Path $desktopTestRoot 'First'
+$secondDesktop = Join-Path $desktopTestRoot 'Second'
+New-Item -Path $firstDesktop, $secondDesktop -ItemType Directory -Force | Out-Null
+try {
+    $expectedDesktopFile = Join-Path $secondDesktop 'SOS Lipa.exe'
+    Set-Content -LiteralPath $expectedDesktopFile -Value 'test'
+    $foundDesktopFile = Find-LipaDesktopFile -DesktopPaths @($firstDesktop, $secondDesktop) `
+        -FileName 'SOS Lipa.exe'
+    Assert-True ($foundDesktopFile.FullName -eq $expectedDesktopFile) `
+        'Een bestand in een van meerdere bureaubladpaden werd niet gevonden.'
+    $missingDesktopFile = Find-LipaDesktopFile -DesktopPaths @($firstDesktop) `
+        -FileName 'SOS Lipa.exe'
+    Assert-True ($null -eq $missingDesktopFile) 'Een ontbrekend bureaubladbestand werd als aanwezig gemeld.'
+}
+finally {
+    if (Test-Path -LiteralPath $desktopTestRoot) {
+        Remove-Item -LiteralPath $desktopTestRoot -Recurse -Force
+    }
+}
+
 $context = New-LipaRunContext -Metadata @{ Workflow = 'Test'; Hostname = 'TEST-PC' }
 $operationCount = 0
 $first = Invoke-LipaStep -Context $context -Id 'baseline.timezone' -Name 'Tijdzone instellen' `

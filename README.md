@@ -104,6 +104,52 @@ devices. It requests UAC elevation when needed and can run individual actions
 or the complete workflow.
 
 Review the requested actions before selecting the full workflow.
+The Windows Update action uses PSWindowsUpdate when it is available and falls
+back to the built-in Windows Update API; the fallback processes updates
+individually so one failing update does not stop the rest. The SOS Lipa
+presence check searches the public desktop, known-folder desktop paths and
+local user-profile desktops, including common OneDrive redirections.
+
+### Windows endpoint provisioning
+
+[`Lipa-Deploy.ps1`](Lipa-Deploy.ps1) optionally imports `config.json` from its
+own directory at startup. A different file path or a one-line JSON object can
+also be entered when prompted, or supplied with `-ConfigPath`. For example:
+
+```json
+{
+  "DeviceName": "ACME-PC01",
+  "CustomerUser": "jane.doe",
+  "CustomerPassword": "<use-a-protected-secret-source>",
+  "AdminPassword": "<use-a-protected-secret-source>",
+  "WindowsEdition": "Pro",
+  "Language": "nl-nl",
+  "AppsToInstall": ["Google.Chrome", "7zip.7zip"],
+  "AppsToSkip": ["Mozilla.Firefox"],
+  "InstallTrendMicro": false,
+  "InstallOffice": true,
+  "OfficeEdition": "Business",
+  "Notes": "Autotask provisioning notes"
+}
+```
+
+The supported `AppsToInstall` values are the winget IDs shown in the script
+and their display names. `WindowsEdition` is recorded/compared only; this
+script does not change Windows licensing or edition. A generic Trend Micro
+agent installer is not available, so `InstallTrendMicro: true` produces an
+explicit warning to use the customer-approved tenant installer. Protect
+configuration files containing passwords and do not commit them.
+
+The full workflow installs manufacturer-specific utilities, checks whether
+the system disk can safely host a hidden 15 GB `UpdateReserve` partition, and
+removes only a curated list of consumer Appx packages. The partition change
+is skipped when BitLocker is active or cannot be verified, free space is
+insufficient, or an existing reserve label is found. If a local customer
+account is created, a one-time scheduled task runs the profile setup at that
+account's next interactive sign-in. It does not configure AutoLogon or store
+account passwords in Winlogon; per-user installs, desktop cleanup, the Lipa
+helpdesk shortcut and Windows 11 taskbar settings are applied in that session.
+Generated ticket reports contain account names, but never account passwords.
 
 ### Datto macOS management
 

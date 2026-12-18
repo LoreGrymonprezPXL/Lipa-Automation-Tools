@@ -79,20 +79,23 @@ app_version() {
   if [ -s "$info" ]; then
     v=$(/usr/libexec/PlistBuddy -c 'Print :System Image Info:version' "$info" 2>/dev/null) || v=""
   fi
+  if ! version_valid "$v"; then
+    v=$(printf '%s\n' "$v" | sed -nE 's/^[^0-9]*([0-9]+([.][0-9]+){0,3}).*/\1/p')
+  fi
   if ! version_valid "$v" && [ -s "$app/Contents/Info.plist" ]; then
     v=$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformVersion' "$app/Contents/Info.plist" 2>/dev/null) || v=""
+  fi
+  if ! version_valid "$v"; then
+    v=$(printf '%s\n' "$v" | sed -nE 's/^([0-9]+([.][0-9]+){0,3}).*/\1/p')
   fi
   version_valid "$v" || return 1
   printf '%s\n' "$v"
 }
 
 installer_complete() {
-  local app="$1" dmg_size
-  dmg_size=$(stat -f %z "$app/Contents/SharedSupport/SharedSupport.dmg" 2>/dev/null) || return 1
-  [[ "$dmg_size" =~ ^[0-9]+$ ]] && [ "$dmg_size" -ge 1000000000 ] || return 1
+  local app="$1"
   [ -d "$app" ] &&
     [ -x "$app/Contents/Resources/startosinstall" ] &&
-    [ -s "$app/Contents/SharedSupport/InstallInfo.plist" ] &&
     app_version "$app" >/dev/null
 }
 
@@ -175,18 +178,54 @@ version_gt() {
 }
 
 # Een al gedownloade installer die nog bruikbaar is: find_reusable <huidige versie> <nieuwste major>
+installer_signature() {
+  local app="$1" dmg="$1/Contents/SharedSupport/SharedSupport.dmg"
+  local start="$1/Contents/Resources/startosinstall" info="$1/Contents/SharedSupport/InstallInfo.plist"
+  local dmg_signature start_signature info_signature
+  if [ -e "$dmg" ]; then
+    dmg_signature=$(stat -f '%z:%m' "$dmg" 2>/dev/null) || return 1
+  else
+    dmg_signature=missing
+  fi
+  start_signature=$(stat -f '%z:%m' "$start" 2>/dev/null) || return 1
+  if [ -s "$info" ]; then
+    info_signature=$(stat -f '%z:%m' "$info" 2>/dev/null) || return 1
+  else
+    info_signature=$(stat -f '%z:%m' "$1/Contents/Info.plist" 2>/dev/null) || return 1
+  fi
+  printf 'dmg=%s;start=%s;info=%s\n' "$dmg_signature" "$start_signature" "$info_signature"
+}
+
 installer_ready_matches() {
   local app="$1" version="$2" signature ready_app ready_version ready_signature
-  signature=$(stat -f '%z:%m' "$app/Contents/SharedSupport/SharedSupport.dmg" 2>/dev/null) || return 1
-  IFS='|' read -r ready_app ready_version ready_signature < "$INSTALLER_READY" 2>/dev/null || return 1
-  [ "$ready_app" = "$app" ] &&
-    [ "$ready_version" = "$version" ] &&
-    [ "$ready_signature" = "$signature" ]
+  local dmg="$app/Contents/SharedSupport/SharedSupport.dmg"
+  signature=$(installer_signature "$app") || return 1
+  if IFS='|' read -r ready_app ready_version ready_signature < "$INSTALLER_READY" 2>/dev/null &&
+      [ "$ready_app" = "$app" ] &&
+      [ "$ready_version" = "$version" ] &&
+      [ "$ready_signature" = "$signature" ]; then
+    return 0
+  fi
+
+  log "Bestaande installer gevonden; volledigheid wordt gecontroleerd."
+  if [ -s "$dmg" ]; then
+    if ! hdiutil verify -quiet "$dmg" >>"$LOG" 2>&1; then
+      log "WAARSCHUWING: bestaande installer is onvolledig of beschadigd."
+      return 1
+    fi
+  elif ! codesign --verify --deep --strict "$app" >>"$LOG" 2>&1; then
+    log "WAARSCHUWING: bestaande installer is onvolledig of beschadigd."
+    return 1
+  fi
+  if ! mark_installer_ready "$app" "$version"; then
+    log "WAARSCHUWING: installerstatus kon niet worden bijgewerkt."
+  fi
+  return 0
 }
 
 mark_installer_ready() {
   local app="$1" version="$2" signature tmp="${INSTALLER_READY}.tmp.$$"
-  signature=$(stat -f '%z:%m' "$app/Contents/SharedSupport/SharedSupport.dmg" 2>/dev/null) || return 1
+  signature=$(installer_signature "$app") || return 1
   printf '%s|%s|%s\n' "$app" "$version" "$signature" > "$tmp" || {
     rm -f "$tmp"
     return 1
@@ -216,6 +255,26 @@ find_installer_candidate() {
 
 find_reusable() {
   find_installer_candidate "$1" "$2" true
+}
+
+find_local_installer() {
+  local current="$1" app version best="" best_version=""
+  for app in "$APPS"/Install\ macOS*.app; do
+    installer_complete "$app" || continue
+    version=$(app_version "$app") || continue
+    version_gt "$version" "$current" || continue
+    if [ -n "$INSTALLER_VERSION" ]; then
+      version_gt "$version" "$INSTALLER_VERSION" && continue
+      version_gt "$INSTALLER_VERSION" "$version" && continue
+    fi
+    installer_ready_matches "$app" "$version" || continue
+    if [ -z "$best_version" ] || version_gt "$version" "$best_version"; then
+      best="$app"
+      best_version="$version"
+    fi
+  done
+  [ -n "$best" ] || return 1
+  printf '%s\n' "$best"
 }
 
 # Escape AppleScript string literals before inserting text into source code.
@@ -537,10 +596,67 @@ ask_restart() {
   return 0
 }
 
+quit_user_apps() {
+  local u uid script result rc line
+  u=$(stat -f%Su /dev/console 2>/dev/null)
+  case "$u" in ""|root|loginwindow|_mbsetupuser)
+    log "Geen GUI-sessie; gebruikersapps afsluiten overgeslagen."
+    return 0
+    ;;
+  esac
+
+  uid=$(id -u "$u") || {
+    log "OPEN:onbekend (gebruikers-ID voor '$u' kon niet worden bepaald)."
+    return 0
+  }
+  script='tell application "System Events"
+    set visibleApps to name of every application process whose background only is false
+    set closedApps to {}
+    set openApps to {}
+    repeat with appName in visibleApps
+      set appNameText to appName as text
+      if appNameText is not "Finder" and appNameText is not "osascript" then
+        try
+          with timeout of 30 seconds
+            tell application appNameText to quit
+            delay 0.5
+            if exists (application process whose name is appNameText) then
+              set end of openApps to appNameText
+            else
+              set end of closedApps to appNameText
+            end if
+          end timeout
+        on error
+          set end of openApps to appNameText
+        end try
+      end if
+    end repeat
+    set oldDelimiters to AppleScript'\''s text item delimiters
+    set AppleScript'\''s text item delimiters to ", "
+    set closedText to "geen"
+    set openText to "geen"
+    if (count of closedApps) > 0 then set closedText to closedApps as text
+    if (count of openApps) > 0 then set openText to openApps as text
+    set AppleScript'\''s text item delimiters to oldDelimiters
+    return "CLOSED:" & closedText & linefeed & "OPEN:" & openText
+  end tell'
+
+  result=$(launchctl asuser "$uid" sudo -u "$u" /usr/bin/osascript -e "$script" 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log "OPEN:onbekend (apps afsluiten voor '$u' mislukte, rc=$rc): $result"
+    return 0
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] && log "$line"
+  done <<< "$result"
+  return 0
+}
+
 # ---- Worker: draait als LaunchDaemon, los van de Datto-job -------------------
 worker() {
   local arch osver newest="" app="" candidate="" version="" name rc list agreed=0 pass="" pass_loaded=0 old_app lock_rc
-  local installer_list installer_rc catalog_versions listed_version
+  local installer_list installer_rc catalog_versions listed_version local_installer
   local fetch auth
   fetch=(--fetch-full-installer); auth=()
   worker_lock; lock_rc=$?
@@ -557,7 +673,7 @@ worker() {
   fi
   [ -n "$INSTALLER_VERSION" ] && fetch+=(--full-installer-version "$INSTALLER_VERSION")
 
-  # 1) Volledige installer nodig? (nieuwe major, of een hogere vaste versie)
+  # 1) Haal de nieuwste volledige installer op als die nieuwer is dan de huidige versie.
   if [ -n "$INSTALLER_VERSION" ]; then
     version_gt "$INSTALLER_VERSION" "$osver" && newest="$INSTALLER_VERSION"
   else
@@ -577,6 +693,13 @@ worker() {
     done <<< "$catalog_versions"
     log "Huidige versie: $osver | nieuwste installer in catalogus: ${newest:-onbekend}"
     version_gt "$newest" "$osver" || newest=""
+    if [ -z "$newest" ]; then
+      local_installer=$(find_local_installer "$osver") || local_installer=""
+      if [ -n "$local_installer" ]; then
+        newest=$(app_version "$local_installer") || newest=""
+        [ -n "$newest" ] && log "Catalogus gaf geen nieuwere versie; bestaande installer wordt gebruikt: $local_installer"
+      fi
+    fi
   fi
 
   if [ -n "$newest" ]; then
@@ -586,9 +709,8 @@ worker() {
       log "Installer staat al klaar: $app"
     else
       for old_app in "$APPS"/Install\ macOS*.app; do
-        [ -d "$old_app" ] && rm -rf "$old_app"
+        [ -d "$old_app" ] && log "Bestaande installer behouden voor hergebruik/resume: $old_app"
       done
-      rm -f "$INSTALLER_READY"
       log "Installer ophalen: softwareupdate ${fetch[*]}  (duurt lang, voortgang hieronder)"
       if run softwareupdate "${fetch[@]}"; then
         candidate=$(find_installer_candidate "$osver" "$newest") || candidate=""
@@ -624,6 +746,7 @@ worker() {
         pass_loaded=1
       fi
       agreed=1
+      quit_user_apps
       run "$app/Contents/Resources/startosinstall" --agreetolicense --nointeraction "${auth[@]}" < <(printf '%s\n' "$pass"); rc=$?
       log "startosinstall eindigde met code $rc"
       [ "$rc" -eq 0 ] && { log "Upgrade gestart; de Mac herstart zo."; return 0; }
@@ -633,11 +756,18 @@ worker() {
     fi
   fi
 
-  # 2) Geen nieuwe major (of upgrade mislukt): gewone updates
+  # 2) Geen bruikbare volledige installer (of upgrade mislukt): gewone updates
   list=$(softwareupdate --list 2>&1); rc=$?
   printf '%s\n' "$list" >> "$LOG"
   [ "$rc" -eq 0 ] || { log "FOUT: softwareupdate --list mislukt (code $rc)."; return "$rc"; }
-  echo "$list" | grep -q 'Label:' || { log "=== Geen updates beschikbaar ==="; return 0; }
+  if ! echo "$list" | grep -q 'Label:'; then
+    if echo "$list" | grep -Eqi 'No updates are available|geen (updates|nieuwe software) beschikbaar'; then
+      log "=== Geen updates beschikbaar ==="
+      return 0
+    fi
+    log "FOUT: softwareupdate --list gaf geen update-lijst en bevestigde niet dat er geen updates zijn."
+    return 1
+  fi
 
   wait_for_power
   start_caffeinate
@@ -646,6 +776,7 @@ worker() {
     run softwareupdate --download --all || log "WAARSCHUWING: vooraf downloaden mislukt."
     if [ "$agreed" -eq 0 ]; then
       ask_restart || { log "Update uitgesteld door gebruiker."; return 0; }
+      agreed=1
     fi
   fi
   if [ "$arch" = arm64 ] && [ "$pass_loaded" -eq 0 ]; then
@@ -657,6 +788,7 @@ worker() {
     pass_loaded=1
   fi
   log "Kleine updates: softwareupdate --install --all --restart"
+  [ "$agreed" -eq 1 ] && quit_user_apps
   run softwareupdate --install --all --restart "${auth[@]}" < <(printf '%s\n' "$pass"); rc=$?
   log "softwareupdate eindigde met code $rc"
   log "=== Worker klaar ==="
@@ -687,7 +819,7 @@ start_daemon() {
   {
     echo '#!/bin/bash'
     declare -p LOG LABEL APPS ADMIN_USER INSTALLER_VERSION RESTART_WARN_SEC PATH PWFILE MAX_DEFERRALS DEFER_FILE SUPPORT_TEL WORKER WORKER_LOCKDIR UI_LOCKDIR INSTALLER_READY
-    declare -f log run version_valid ac_ok app_version installer_complete has_complete_installer installer_ready_matches mark_installer_ready version_gt find_installer_candidate find_reusable applescript_escape notify notify_banner notify_power pid_is_running popup_lock_acquire popup_lock_release worker_pid_is_running worker_cleanup worker_lock wait_for_power start_caffeinate ask_restart worker
+    declare -f log run version_valid ac_ok app_version installer_complete has_complete_installer installer_signature installer_ready_matches mark_installer_ready version_gt find_installer_candidate find_reusable find_local_installer applescript_escape notify notify_banner notify_power pid_is_running popup_lock_acquire popup_lock_release worker_pid_is_running worker_cleanup worker_lock wait_for_power start_caffeinate ask_restart quit_user_apps worker
     echo 'worker "$@"'
   } > "$worker_tmp" || {
     rm -f "$PWFILE"

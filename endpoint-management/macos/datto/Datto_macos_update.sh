@@ -177,6 +177,14 @@ version_gt() {
     }'
 }
 
+installer_version_eligible() {
+    local version="$1" current="$2"
+    local version_major="${version%%.*}" current_major="${current%%.*}"
+    version_gt "$version" "$current" || return 1
+    version_gt "$version_major" "$current_major" || return 1
+    [ -z "$INSTALLER_VERSION" ] || [ "$version" = "$INSTALLER_VERSION" ]
+}
+
 # Een al gedownloade installer die nog bruikbaar is: find_reusable <huidige versie> <nieuwste major>
 installer_signature() {
   local app="$1" dmg="$1/Contents/SharedSupport/SharedSupport.dmg"
@@ -242,7 +250,7 @@ find_installer_candidate() {
   for app in "$APPS"/Install\ macOS*.app; do
     installer_complete "$app" || continue
     v=$(app_version "$app") || continue
-    version_gt "$v" "$1" || continue
+    installer_version_eligible "$v" "$1" || continue
     version_gt "$v" "$target" && continue
     version_gt "$target" "$v" && continue
     if [ "$require_ready" = true ]; then
@@ -262,11 +270,7 @@ find_local_installer() {
   for app in "$APPS"/Install\ macOS*.app; do
     installer_complete "$app" || continue
     version=$(app_version "$app") || continue
-    version_gt "$version" "$current" || continue
-    if [ -n "$INSTALLER_VERSION" ]; then
-      version_gt "$version" "$INSTALLER_VERSION" && continue
-      version_gt "$INSTALLER_VERSION" "$version" && continue
-    fi
+    installer_version_eligible "$version" "$current" || continue
     installer_ready_matches "$app" "$version" || continue
     if [ -z "$best_version" ] || version_gt "$version" "$best_version"; then
       best="$app"
@@ -655,7 +659,7 @@ quit_user_apps() {
 
 # ---- Worker: draait als LaunchDaemon, los van de Datto-job -------------------
 worker() {
-  local arch osver newest="" app="" candidate="" version="" name rc list agreed=0 pass="" pass_loaded=0 old_app lock_rc
+  local arch osver cur newest="" app="" candidate="" version="" name rc list agreed=0 pass="" pass_loaded=0 old_app lock_rc
   local installer_list installer_rc catalog_versions listed_version local_installer
   local fetch auth
   fetch=(--fetch-full-installer); auth=()
@@ -667,6 +671,7 @@ worker() {
   esac
 
   arch=$(uname -m); osver=$(sw_vers -productVersion)
+  cur=${osver%%.*}
   log "=== Worker gestart: macOS $osver ($arch) ==="
   if [ "$arch" = arm64 ]; then
     auth=(--user "$ADMIN_USER" --stdinpass)
@@ -675,7 +680,11 @@ worker() {
 
   # 1) Haal de nieuwste volledige installer op als die nieuwer is dan de huidige versie.
   if [ -n "$INSTALLER_VERSION" ]; then
-    version_gt "$INSTALLER_VERSION" "$osver" && newest="$INSTALLER_VERSION"
+    if version_gt "${INSTALLER_VERSION%%.*}" "$cur"; then
+      newest="$INSTALLER_VERSION"
+    else
+      log "Volledige installer overgeslagen: INSTALLER_VERSION $INSTALLER_VERSION heeft geen hogere major dan macOS $cur."
+    fi
   else
     installer_list=$(softwareupdate --list-full-installers 2>&1)
     installer_rc=$?
@@ -692,8 +701,11 @@ worker() {
       fi
     done <<< "$catalog_versions"
     log "Huidige versie: $osver | nieuwste installer in catalogus: ${newest:-onbekend}"
-    version_gt "$newest" "$osver" || newest=""
-    if [ -z "$newest" ]; then
+    if [ -n "$newest" ] && ! version_gt "${newest%%.*}" "$cur"; then
+      log "Volledige installer overgeslagen: nieuwste versie $newest heeft geen hogere major dan macOS $cur."
+      newest=""
+    fi
+    if [ -z "$newest" ] && [ -z "$catalog_versions" ]; then
       local_installer=$(find_local_installer "$osver") || local_installer=""
       if [ -n "$local_installer" ]; then
         newest=$(app_version "$local_installer") || newest=""
@@ -750,7 +762,7 @@ worker() {
       run "$app/Contents/Resources/startosinstall" --agreetolicense --nointeraction "${auth[@]}" < <(printf '%s\n' "$pass"); rc=$?
       log "startosinstall eindigde met code $rc"
       [ "$rc" -eq 0 ] && { log "Upgrade gestart; de Mac herstart zo."; return 0; }
-      log "WAARSCHUWING: startosinstall mislukt; terugval op kleine updates."
+      log "WAARSCHUWING: startosinstall voor macOS $version mislukt (code $rc); terugval op softwareupdate --list en --install --all --restart."
     else
       log "Geen installer beschikbaar; verder met kleine updates."
     fi
@@ -819,7 +831,7 @@ start_daemon() {
   {
     echo '#!/bin/bash'
     declare -p LOG LABEL APPS ADMIN_USER INSTALLER_VERSION RESTART_WARN_SEC PATH PWFILE MAX_DEFERRALS DEFER_FILE SUPPORT_TEL WORKER WORKER_LOCKDIR UI_LOCKDIR INSTALLER_READY
-    declare -f log run version_valid ac_ok app_version installer_complete has_complete_installer installer_signature installer_ready_matches mark_installer_ready version_gt find_installer_candidate find_reusable find_local_installer applescript_escape notify notify_banner notify_power pid_is_running popup_lock_acquire popup_lock_release worker_pid_is_running worker_cleanup worker_lock wait_for_power start_caffeinate ask_restart quit_user_apps worker
+    declare -f log run version_valid ac_ok app_version installer_complete has_complete_installer installer_signature installer_ready_matches mark_installer_ready version_gt installer_version_eligible find_installer_candidate find_reusable find_local_installer applescript_escape notify notify_banner notify_power pid_is_running popup_lock_acquire popup_lock_release worker_pid_is_running worker_cleanup worker_lock wait_for_power start_caffeinate ask_restart quit_user_apps worker
     echo 'worker "$@"'
   } > "$worker_tmp" || {
     rm -f "$PWFILE"

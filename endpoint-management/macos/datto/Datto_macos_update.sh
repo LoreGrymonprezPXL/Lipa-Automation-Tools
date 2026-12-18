@@ -4,7 +4,8 @@
 #
 #   Starter (Datto-job, enkele seconden) -> eenmalige LaunchDaemon -> worker
 #   De worker haalt de installer op, waarschuwt de gebruiker en installeert.
-#   Datto toont "Completed" zodra de daemon draait; een herstart maakt niets stuk.
+#   Datto "Completed" betekent: daemon gestart. Het resultaat staat in het log.
+#   Uitgesteld of mislukt? De volgende run probeert opnieuw: plan de job terugkerend.
 #
 #   Live meekijken (SSH):   tail -f /var/log/lipa-macos-upgrade.log
 #
@@ -12,44 +13,32 @@
 #   ADMIN_USER / ADMIN_PASS  volume-owner, ALLEEN nodig op Apple Silicon [clientadmin / -]
 #                            (ADMIN_PASS als gemaskeerde variabele)
 #   MIN_FREE_GB              minimaal vrije schijfruimte in GB           [35]
-#   INSTALLER_VERSION        vaste installerversie, bv. 26.7.3           [leeg = Apple kiest]
+#   INSTALLER_VERSION        vaste installerversie, bv. 26.7.3           [leeg = nieuwste]
 #   RESTART_WARN_SEC         zo lang staat de herstart-melding open      [120]
 #   MAX_DEFERRALS            maximaal aantal keren uitstellen            [2]
-#   TEST_UI_ONLY             alleen meldingen testen, niets upgraden    [true]
-#   TEST_UI_TIMEOUT          tijd per testmelding in seconden           [15]
-#   TEST_LOW_DISK_MSG        melding te weinig opslagruimte tonen       [true]
-#   TEST_NO_AC_MSG           melding laptop niet aan oplader tonen      [true]
-#   TEST_NORMAL_RESTART_MSG  gewone herstartmelding tonen               [true]
-#   TEST_FORCED_RESTART_MSG  verplichte herstartmelding tonen           [true]
+#   TEST_UI_ONLY             alleen meldingen testen, niets upgraden     [false]
+#   TEST_UI_TIMEOUT          tijd per testmelding in seconden            [15]
+#   TEST_LOW_DISK_MSG        melding te weinig opslagruimte tonen        [false]
+#   TEST_NO_AC_MSG           melding laptop niet aan oplader tonen       [false]
+#   TEST_NORMAL_RESTART_MSG  herstartmelding met uitstel tonen           [false]
+#   TEST_FORCED_RESTART_MSG  verplichte herstartmelding tonen            [false]
 #
-# De gebruiker krijgt ALLEEN een melding als het moet:
-#   - te weinig opslagruimte  -> vrijmaken of Lipa support bellen
-#   - niet op netstroom       -> lader aansluiten
-#   - herstart nodig          -> sla uw werk op, de laptop herstart
-# Exitcodes: 0 = gestart of niets te doen | 1 = daemon starten mislukt | 2 = pre-flight niet OK
+# Exitcodes: 0 = gestart, test klaar of al bezig | 1 = daemon starten mislukt
+#            2 = pre-flight of configuratie niet OK
 # =============================================================================
-#
-# Samenvatting uitgevoerde verbeteringen:
-# - Herstartmeldingen en uitstelregistratie werkend gemaakt in de worker.
-# - Deferral-variabelen toegevoegd, inclusief standaardwaarde van twee uitstellen.
-# - Installer-versies betrouwbaarder bepaald via Apple-metadata en versievergelijking.
-# - Mislukte installer-downloads worden nu correct gelogd en afgebroken.
-# - Bestaande installers en het Apple Silicon-wachtwoord veiliger afgehandeld.
-#
 
 ADMIN_USER="${ADMIN_USER:-clientadmin}"
 MIN_FREE_GB="${MIN_FREE_GB:-35}"
 INSTALLER_VERSION="${INSTALLER_VERSION:-}"
 RESTART_WARN_SEC="${RESTART_WARN_SEC:-120}"
 MAX_DEFERRALS="${MAX_DEFERRALS:-2}"
-TEST_UI_ONLY="${TEST_UI_ONLY:-true}"
+TEST_UI_ONLY="${TEST_UI_ONLY:-false}"
 TEST_UI_TIMEOUT="${TEST_UI_TIMEOUT:-15}"
-TEST_LOW_DISK_MSG="${TEST_LOW_DISK_MSG:-true}"
-TEST_NO_AC_MSG="${TEST_NO_AC_MSG:-true}"
-TEST_NORMAL_RESTART_MSG="${TEST_NORMAL_RESTART_MSG:-true}"
-TEST_FORCED_RESTART_MSG="${TEST_FORCED_RESTART_MSG:-true}"
+TEST_LOW_DISK_MSG="${TEST_LOW_DISK_MSG:-false}"
+TEST_NO_AC_MSG="${TEST_NO_AC_MSG:-false}"
+TEST_NORMAL_RESTART_MSG="${TEST_NORMAL_RESTART_MSG:-false}"
+TEST_FORCED_RESTART_MSG="${TEST_FORCED_RESTART_MSG:-false}"
 SUPPORT_TEL="011 462325"
-RESTART_MSG="Herstart nodig: uw laptop herstart automatisch over enkele minuten om de update te installeren. Sla nu uw werk op."
 
 LOG=/var/log/lipa-macos-upgrade.log
 LABEL=com.lipaict.macos-upgrade
@@ -72,39 +61,51 @@ find_app() {
   return 1
 }
 
-# Major-versie van een "Install macOS <naam>.app".
-app_major() {
-  case "$1" in *Tahoe*) echo 26;; *Sequoia*) echo 15;; *Sonoma*) echo 14;; *Ventura*) echo 13;;
-               *Monterey*) echo 12;; *"Big Sur"*) echo 11;; *) echo 0;; esac
-}
-
+# macOS-versie in een installer. Eerst exact (uit SharedSupport.dmg), anders uit Info.plist.
 app_version() {
-  /usr/libexec/PlistBuddy -c 'Print :System Image Info:version' \
-    "$1/Contents/SharedSupport/InstallInfo.plist" 2>/dev/null
+  local mnt xml v=""
+  if mnt=$(mktemp -d /private/tmp/lipa-ss.XXXXXX 2>/dev/null); then
+    if hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mnt" "$1/Contents/SharedSupport/SharedSupport.dmg" >/dev/null 2>&1; then
+      xml="$mnt/com_apple_MobileAsset_MacSoftwareUpdate/com_apple_MobileAsset_MacSoftwareUpdate.xml"
+      [ -f "$xml" ] && v=$(/usr/libexec/PlistBuddy -c 'Print :Assets:0:OSVersion' "$xml" 2>/dev/null)
+      hdiutil detach -quiet "$mnt" >/dev/null 2>&1
+    fi
+    rmdir "$mnt" 2>/dev/null
+  fi
+  if [ -z "$v" ] && [ -f "$1/Contents/Info.plist" ]; then
+    v=$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformVersion' "$1/Contents/Info.plist" 2>/dev/null)
+  fi
+  printf '%s\n' "$v"
 }
 
 version_gt() {
-  awk -F. -v a="$1" -v b="$2" '
+  awk -v a="$1" -v b="$2" '
     BEGIN {
-      split(a, av); split(b, bv); n = 4
-      for (i = 1; i <= n; i++) {
-        ai = (av[i] == "" ? 0 : av[i]) + 0
-        bi = (bv[i] == "" ? 0 : bv[i]) + 0
-        if (ai > bi) exit 0
-        if (ai < bi) exit 1
+      split(a, av, "."); split(b, bv, ".")
+      for (i = 1; i <= 4; i++) {
+        if (av[i] + 0 > bv[i] + 0) exit 0
+        if (av[i] + 0 < bv[i] + 0) exit 1
       }
       exit 1
     }'
 }
 
-app_is_newer() {
-  local app="$1" current="$2" version
-  version=$(app_version "$app")
-  if [ -n "$version" ]; then
-    version_gt "$version" "$current"
-    return $?
-  fi
-  [ "$(app_major "$app")" -gt "${current%%.*}" ]
+# Een al gedownloade installer die nog bruikbaar is: find_reusable <huidige versie> <nieuwste major>
+find_reusable() {
+  local app v
+  for app in "$APPS"/Install\ macOS*.app; do
+    [ -d "$app" ] || continue
+    v=$(app_version "$app")
+    [ -n "$v" ] && version_gt "$v" "$1" || continue
+    if [ -n "$INSTALLER_VERSION" ]; then
+      version_gt "$v" "$INSTALLER_VERSION" && continue
+      version_gt "$INSTALLER_VERSION" "$v" && continue
+    else
+      [ "${v%%.*}" -ge "$2" ] || continue
+    fi
+    printf '%s\n' "$app"; return 0
+  done
+  return 1
 }
 
 # Popup in de GUI-sessie van de ingelogde gebruiker; geeft zichzelf op na <sec> seconden.
@@ -132,7 +133,7 @@ wait_for_power() {
 }
 
 # Vraagt bij herstart om bevestiging met max $MAX_DEFERRALS keer uitstellen.
-# Return 0 = nu herstarten/doorgaan | Return 1 = uitgesteld
+# Geen reactie telt als uitstellen. Return 0 = nu doorgaan | 1 = uitgesteld
 ask_restart() {
   local u uid count rem out
   u=$(stat -f%Su /dev/console 2>/dev/null)
@@ -151,8 +152,8 @@ ask_restart() {
   if [ "$count" -lt "$MAX_DEFERRALS" ]; then
     rem=$((MAX_DEFERRALS - count))
     out=$(launchctl asuser "$uid" sudo -u "$u" /usr/bin/osascript -e \
-      "display dialog \"Er staat een macOS-update klaar waarvoor een herstart nodig is. U kunt dit nog $rem keer uitstellen.\" with title \"Lipa ICT - macOS update\" buttons {\"Uitstellen\", \"Nu herstarten\"} default button \"Nu herstarten\" with icon caution giving up after $RESTART_WARN_SEC" 2>&1)
-    log "Keuze aan '$u' (uitstel $count/$MAX_DEFERRALS): ${out:-timeout}"
+      "display dialog \"Er staat een macOS-update klaar waarvoor een herstart nodig is. Sla uw werk op voor u op Nu herstarten klikt. U kunt nog $rem keer uitstellen.\" with title \"Lipa ICT - macOS update\" buttons {\"Uitstellen\", \"Nu herstarten\"} default button \"Uitstellen\" with icon caution giving up after $RESTART_WARN_SEC" 2>&1)
+    log "Keuze aan '$u' (uitstel $count/$MAX_DEFERRALS): ${out:-geen uitvoer}"
 
     if echo "$out" | grep -q "Nu herstarten"; then
       rm -f "$DEFER_FILE"
@@ -166,15 +167,17 @@ ask_restart() {
   fi
 
   out=$(launchctl asuser "$uid" sudo -u "$u" /usr/bin/osascript -e \
-    "display dialog \"Maximaal aantal keer uitgesteld ($MAX_DEFERRALS/$MAX_DEFERRALS). Sla uw werk nu op; uw Mac herstart zo.\" with title \"Lipa ICT - Verplichte herstart\" buttons {\"Nu herstarten\"} default button \"Nu herstarten\" with icon caution giving up after $RESTART_WARN_SEC" 2>&1)
-  log "Verplichte herstartmelding aan '$u': ${out:-timeout}"
+    "display dialog \"Maximaal aantal keer uitgesteld. Sla uw werk nu op; uw Mac wordt bijgewerkt en herstart.\" with title \"Lipa ICT - Verplichte herstart\" buttons {\"Nu herstarten\"} default button \"Nu herstarten\" with icon caution giving up after $RESTART_WARN_SEC" 2>&1)
+  log "Verplichte herstartmelding aan '$u': ${out:-geen uitvoer}"
   rm -f "$DEFER_FILE"
   return 0
 }
 
 # ---- Worker: draait als LaunchDaemon, los van de Datto-job -------------------
 worker() {
-  local arch osver cur newest app name rc pass="" old_app fetch=(--fetch-full-installer) auth=()
+  local arch osver cur newest="" app="" name rc list agreed=0 pass="" old_app
+  local fetch auth
+  fetch=(--fetch-full-installer); auth=()
   [ "${1:-}" = notice ] && { notify "$2" "$3"; return 0; }     # alleen een popup tonen (voor pre-flight fouten)
   arch=$(uname -m); osver=$(sw_vers -productVersion); cur=${osver%%.*}
   log "=== Worker gestart: macOS $osver ($arch) ==="
@@ -189,46 +192,61 @@ worker() {
   fi
   [ -n "$INSTALLER_VERSION" ] && fetch+=(--full-installer-version "$INSTALLER_VERSION")
 
-  # 1) Nieuwe major beschikbaar? Dan volledige installer ophalen en startosinstall draaien.
-  newest=$(softwareupdate --list-full-installers 2>/dev/null | sed -n 's/.*Version: \([0-9]*\).*/\1/p' | sort -n | tail -1)
-  log "Huidige major: $cur | nieuwste major in catalogus: ${newest:-onbekend}"
-  if [ -n "$INSTALLER_VERSION" ] || [ "${newest:-0}" -gt "$cur" ]; then
-    app=$(find_app)
-    if [ -n "$app" ] && [ -z "$INSTALLER_VERSION" ] && app_is_newer "$app" "$osver"; then
+  # 1) Volledige installer nodig? (nieuwe major, of een hogere vaste versie)
+  if [ -n "$INSTALLER_VERSION" ]; then
+    version_gt "$INSTALLER_VERSION" "$osver" && newest=${INSTALLER_VERSION%%.*}
+  else
+    newest=$(softwareupdate --list-full-installers 2>/dev/null | sed -n 's/.*Version: \([0-9]*\).*/\1/p' | sort -n | tail -1)
+    log "Huidige major: $cur | nieuwste major in catalogus: ${newest:-onbekend}"
+    [ "${newest:-0}" -gt "$cur" ] || newest=""
+  fi
+
+  if [ -n "$newest" ]; then
+    if app=$(find_reusable "$osver" "$newest"); then
       log "Installer staat al klaar: $app"
     else
       for old_app in "$APPS"/Install\ macOS*.app; do
         [ -d "$old_app" ] && rm -rf "$old_app"
       done
       log "Installer ophalen: softwareupdate ${fetch[*]}  (duurt lang, voortgang hieronder)"
-      if ! run softwareupdate "${fetch[@]}"; then
+      if run softwareupdate "${fetch[@]}"; then
+        app=$(find_app)
+      else
         log "FOUT: ophalen van de macOS-installer is mislukt."
-        return 1
+        app=""
       fi
-      log "fetch-full-installer succesvol afgerond."
-      app=$(find_app)
     fi
 
-    if [ -n "$app" ] && app_is_newer "$app" "$osver"; then
+    if [ -n "$app" ]; then
       name=$(basename "$app" .app); name=${name#Install }
-      log "Installer klaar: $name. Netstroom controleren, gebruiker om herstart waarschuwen, daarna startosinstall."
-      wait_for_power || { log "FOUT: geen netstroom; upgrade uitgesteld (installer blijft staan voor de volgende run)."; return 1; }
-      ask_restart || { log "Update/herstart uitgesteld door gebruiker."; return 0; }
-      run "$app/Contents/Resources/startosinstall" --agreetolicense --forcequitapps --nointeraction "${auth[@]}" < <(printf '%s\n' "$pass"); rc=$?
+      log "Installer klaar: $name."
+      wait_for_power || { log "FOUT: geen netstroom; upgrade uitgesteld (installer blijft staan)."; return 1; }
+      ask_restart || { log "Upgrade uitgesteld door gebruiker."; return 0; }
+      agreed=1
+      run "$app/Contents/Resources/startosinstall" --agreetolicense --nointeraction "${auth[@]}" < <(printf '%s\n' "$pass"); rc=$?
       log "startosinstall eindigde met code $rc"
       [ "$rc" -eq 0 ] && { log "Upgrade gestart; de Mac herstart zo."; return 0; }
       log "WAARSCHUWING: startosinstall mislukt; terugval op kleine updates."
     else
-      log "Geen geschikte nieuwe major-installer; verder met kleine updates."
+      log "Geen installer beschikbaar; verder met kleine updates."
     fi
   fi
 
   # 2) Geen nieuwe major (of upgrade mislukt): gewone updates
-  log "Kleine updates: softwareupdate --install --all --restart"
-  if softwareupdate --list 2>&1 | grep -qi restart; then                  # herstart nodig? dan pas een melding
+  list=$(softwareupdate --list 2>&1); rc=$?
+  printf '%s\n' "$list" >> "$LOG"
+  [ "$rc" -eq 0 ] || { log "FOUT: softwareupdate --list mislukt (code $rc)."; return "$rc"; }
+  echo "$list" | grep -q 'Label:' || { log "=== Geen updates beschikbaar ==="; return 0; }
+
+  if echo "$list" | grep -qi 'action: restart'; then     # herstart nodig? dan pas een melding
     wait_for_power || { log "FOUT: geen netstroom; updates uitgesteld tot de volgende run."; return 1; }
-    notify "$RESTART_MSG" "$RESTART_WARN_SEC"
+    log "Updates eerst downloaden, daarna pas de gebruiker storen."
+    run softwareupdate --download --all || log "WAARSCHUWING: vooraf downloaden mislukt."
+    if [ "$agreed" -eq 0 ]; then
+      ask_restart || { log "Update uitgesteld door gebruiker."; return 0; }
+    fi
   fi
+  log "Kleine updates: softwareupdate --install --all --restart"
   run softwareupdate --install --all --restart "${auth[@]}" < <(printf '%s\n' "$pass"); rc=$?
   log "softwareupdate eindigde met code $rc"
   log "=== Worker klaar ==="
@@ -243,8 +261,8 @@ start_daemon() {
   local label="$1" a args="" plist="$DIR/$1.plist"; shift
   for a in "$@"; do args="$args<string>$a</string>"; done
   { echo '#!/bin/bash'                          # worker = dezelfde functies + variabelen, als scriptbestand
-    declare -p LOG LABEL APPS ADMIN_USER INSTALLER_VERSION RESTART_WARN_SEC RESTART_MSG PATH PWFILE MAX_DEFERRALS DEFER_FILE
-    declare -f log ac_ok run find_app app_major app_version version_gt app_is_newer notify wait_for_power ask_restart worker
+    declare -p LOG LABEL APPS ADMIN_USER INSTALLER_VERSION RESTART_WARN_SEC PATH PWFILE MAX_DEFERRALS DEFER_FILE
+    declare -f log ac_ok run find_app app_version version_gt find_reusable notify wait_for_power ask_restart worker
     echo 'worker "$@"'; } > "$WORKER.new"
   chmod 700 "$WORKER.new"; mv -f "$WORKER.new" "$WORKER"
   cat > "$plist" <<EOF
@@ -270,44 +288,34 @@ EOF
   rm -f "$plist"                                # worker verwijdert het wachtwoord na het lezen
 }
 
+# ---- Controle van root en configuratie ----------------------------------------
+[ "$(id -u)" -eq 0 ] || { echo "Dit script moet als root draaien."; exit 2; }
+for v in MIN_FREE_GB RESTART_WARN_SEC MAX_DEFERRALS TEST_UI_TIMEOUT; do
+  case "${!v}" in ''|*[!0-9]*) echo "FOUT: $v moet een geheel getal zijn (nu: '${!v}')."; exit 2;; esac
+done
+case "$INSTALLER_VERSION" in *[!0-9.]*) echo "FOUT: ongeldige INSTALLER_VERSION '$INSTALLER_VERSION'."; exit 2;; esac
+mkdir -p "$DIR" "$(dirname "$LOG")"; chmod 755 "$DIR"; touch "$LOG"; chmod 644 "$LOG"
+
 # ---- Veilige UI-testmodus -----------------------------------------------------
-TEST_UI_ONLY=$(printf '%s' "$TEST_UI_ONLY" | tr '[:upper:]' '[:lower:]')
-case "$TEST_UI_ONLY" in
-  true|1|yes|on) TEST_UI_ONLY=true ;;
-  false|0|no|off) TEST_UI_ONLY=false ;;
-  *) TEST_UI_ONLY=false ;;
-esac
-case "${1:-}" in
-  --test-ui|test-ui) TEST_UI_ONLY=true ;;
-esac
+is_true() { case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in true|1|yes|on) return 0;; *) return 1;; esac; }
+case "${1:-}" in --test-ui|test-ui) TEST_UI_ONLY=true ;; esac
 
-if [ "$TEST_UI_ONLY" = true ]; then
-  mkdir -p "$DIR"; chmod 755 "$DIR"
-  touch "$LOG"; chmod 644 "$LOG"
+if is_true "$TEST_UI_ONLY"; then
   RESTART_WARN_SEC="$TEST_UI_TIMEOUT"
-  rm -f "$DEFER_FILE"
+  DEFER_FILE="$DEFER_FILE.test"                # echte uitstelteller niet aanraken
+  log "=== UI-test: geen download, installatie of herstart ==="
 
-  echo "=== Lipa ICT UI-testmodus actief: geen update, download of herstart ==="
-  log "=== UI-test: geen download, installatie of herstart wordt uitgevoerd ==="
-  TEST_LOW_DISK_MSG=$(printf '%s' "$TEST_LOW_DISK_MSG" | tr '[:upper:]' '[:lower:]')
-  TEST_NO_AC_MSG=$(printf '%s' "$TEST_NO_AC_MSG" | tr '[:upper:]' '[:lower:]')
-  TEST_NORMAL_RESTART_MSG=$(printf '%s' "$TEST_NORMAL_RESTART_MSG" | tr '[:upper:]' '[:lower:]')
-  TEST_FORCED_RESTART_MSG=$(printf '%s' "$TEST_FORCED_RESTART_MSG" | tr '[:upper:]' '[:lower:]')
-
-  [ "$TEST_LOW_DISK_MSG" = true ] && \
+  is_true "$TEST_LOW_DISK_MSG" && \
     notify "TEST: Er is te weinig opslagruimte om de macOS-update te installeren. Maak ruimte vrij of bel Lipa support op $SUPPORT_TEL." "$TEST_UI_TIMEOUT"
-  [ "$TEST_NO_AC_MSG" = true ] && \
+  is_true "$TEST_NO_AC_MSG" && \
     notify "TEST: Sluit uw laptop aan op netstroom zodat de macOS-update kan doorgaan." "$TEST_UI_TIMEOUT"
-  [ "$TEST_NORMAL_RESTART_MSG" = true ] && notify "$RESTART_MSG" "$TEST_UI_TIMEOUT"
-
-  if [ "$TEST_NORMAL_RESTART_MSG" = true ]; then
+  if is_true "$TEST_NORMAL_RESTART_MSG"; then
     rm -f "$DEFER_FILE"
-    ask_restart || true
+    ask_restart
   fi
-
-  if [ "$TEST_FORCED_RESTART_MSG" = true ]; then
+  if is_true "$TEST_FORCED_RESTART_MSG"; then
     printf '%s\n' "$MAX_DEFERRALS" > "$DEFER_FILE"
-    ask_restart || true
+    ask_restart
   fi
   rm -f "$DEFER_FILE"
 
@@ -316,9 +324,6 @@ if [ "$TEST_UI_ONLY" = true ]; then
 fi
 
 # ---- Starter: pre-flight, daemon starten, afsluiten --------------------------
-[ "$(id -u)" -eq 0 ] || { echo "Dit script moet als root draaien."; exit 2; }
-mkdir -p "$DIR" "$(dirname "$LOG")"; chmod 755 "$DIR"; touch "$LOG"; chmod 644 "$LOG"
-
 OS=$(sw_vers -productVersion)
 log "=== Starter: macOS $OS ($(uname -m)) op $(scutil --get ComputerName 2>/dev/null) ==="
 IFS=. read -r MAJ MIN _ <<< "$OS"
@@ -329,14 +334,19 @@ if launchctl print "system/$LABEL" 2>/dev/null | grep -q 'state = running' || pg
 fi
 
 ac_ok || fail "Mac hangt niet aan netstroom (AC Power)." "Sluit uw laptop aan op netstroom zodat de macOS-update kan doorgaan."
+# Staat de installer al op schijf, dan is die ruimte (ongeveer 15 GB) niet opnieuw nodig.
+NEED_GB=$MIN_FREE_GB
+find_app >/dev/null && [ "$NEED_GB" -gt 15 ] && NEED_GB=$((NEED_GB - 15))
 FREE=$(df -Pk /System/Volumes/Data | awk 'NR==2{printf "%d", $4/1048576}')
-[ "$FREE" -ge "$MIN_FREE_GB" ] || fail "Slechts ${FREE} GB vrij; minimaal ${MIN_FREE_GB} GB nodig." \
+[ "$FREE" -ge "$NEED_GB" ] || fail "Slechts ${FREE} GB vrij; minimaal ${NEED_GB} GB nodig." \
   "Er is te weinig opslagruimte om de macOS-update te installeren. Maak ruimte vrij of bel Lipa support op $SUPPORT_TEL."
 log "Pre-flight OK: netstroom aangesloten, ${FREE} GB vrij."
 
 if [ "$(uname -m)" = arm64 ]; then
   [ -n "$ADMIN_PASS" ] || fail "Apple Silicon vereist ADMIN_PASS (volume-owner: $ADMIN_USER)."
   dscl . -authonly "$ADMIN_USER" "$ADMIN_PASS" >/dev/null 2>&1 || fail "Wachtwoord van '$ADMIN_USER' is onjuist."
+  UUID=$(dscl . -read "/Users/$ADMIN_USER" GeneratedUID | awk '{print $2}')
+  diskutil apfs listUsers / | grep -A2 "$UUID" | grep -q 'Volume Owner: Yes' || fail "'$ADMIN_USER' is geen volume-owner."
   rm -f "$PWFILE"
   ( umask 077; printf '%s\n' "$ADMIN_PASS" > "$PWFILE" )           # wordt via stdin aan de daemon gegeven
   PWKEY="<key>StandardInPath</key><string>$PWFILE</string>"

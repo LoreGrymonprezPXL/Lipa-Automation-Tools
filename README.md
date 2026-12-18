@@ -170,7 +170,7 @@ Bash scripts for Datto RMM:
 - `Datto_macos_update.sh` is the recommended Datto component. It starts a
   short-lived job, then runs the update in the background as a one-time
   LaunchDaemon. It handles major upgrades, regular updates, AC power,
-  disk space and restart notifications.
+  disk space, concurrent Quick Jobs and restart notifications.
 - `MacOSAutoPatching.sh` is an older alternative workflow. Do not deploy both
   scripts as scheduled jobs on the same device.
 
@@ -179,8 +179,11 @@ environment variables and root permissions for the target devices. Keeping
 the second file in the repository prevents accidental loss of the older
 workflow, but it is not part of the recommended Datto policy.
 
-The supported Lipa ICT baseline is **macOS 13.3 Ventura and newer**. Older
-macOS versions are stopped before the update starts.
+The supported Lipa ICT baseline for this component is **macOS 12 Monterey and
+newer**. Older versions are logged as `SKIP` and exit successfully to avoid
+noisy Quick Job failures. Macs without a battery (such as iMacs) are treated as
+AC-powered; a MacBook on battery starts its worker but waits for AC before
+downloading or installing.
 
 #### Datto verification guide
 
@@ -198,9 +201,9 @@ df -Pk /System/Volumes/Data
 softwareupdate --list
 ```
 
-`id -u` must return `0`, the Mac should be connected to AC power, and
-`softwareupdate --list` should show available updates or report that no
-updates are available.
+`id -u` must return `0`. `softwareupdate --list` should show available updates
+or report that no updates are available. AC power is checked by the worker;
+the Quick Job does not fail just because a MacBook is on battery.
 
 Run the full update workflow:
 
@@ -209,12 +212,13 @@ chmod 700 ./Datto_macos_update.sh
 sudo ./Datto_macos_update.sh
 ```
 
-The Datto job first checks macOS support, AC power and free disk space.
-Apple Silicon also requires a valid volume-owner account. The background
-worker then:
+The Datto job checks macOS support and free disk space. Apple Silicon also
+requires a valid APFS volume-owner account and a masked password variable. The
+background worker then:
 
-1. Downloads the newest full installer from Apple's update catalog.
-2. Waits for AC power and asks the user to postpone the restart at most twice.
+1. Waits for AC power when the Mac has a battery, then downloads the newest
+   compatible full installer from Apple's update catalog.
+2. Asks the user to postpone the restart at most twice.
 3. Starts `startosinstall`.
 4. Falls back to normal `softwareupdate --install --all --restart` updates if
    no suitable major installer is available.
@@ -228,7 +232,7 @@ MIN_FREE_GB=35
 INSTALLER_VERSION=
 RESTART_WARN_SEC=120
 MAX_DEFERRALS=2
-TEST_UI_ONLY=true
+TEST_UI_ONLY=false
 TEST_UI_TIMEOUT=15
 TEST_LOW_DISK_MSG=true
 TEST_NO_AC_MSG=true
@@ -236,10 +240,9 @@ TEST_NORMAL_RESTART_MSG=true
 TEST_FORCED_RESTART_MSG=true
 ```
 
-The script currently defaults `TEST_UI_ONLY` to `true`, so a QuickJob only
-shows the UI messages and does not update or restart the Mac. Set
-`TEST_UI_ONLY=false` as a Datto component variable to run the real update
-workflow.
+The script defaults `TEST_UI_ONLY` to `false`, so a Quick Job runs the update
+workflow. Set `TEST_UI_ONLY=true` to show the UI test messages without
+updating or restarting the Mac.
 
 ```bash
 TEST_UI_ONLY=false
@@ -264,11 +267,12 @@ Set `INSTALLER_VERSION` only when a fixed macOS version is required. On Apple
 Silicon, `ADMIN_USER` must be a SecureToken/volume-owner account and
 `ADMIN_PASS` must be configured as a masked Datto password variable.
 
-The component is designed for an unattended Datto scheduled job. It must run
+The component is designed for Datto Quick Jobs and scheduled jobs. It must run
 as `root`. Intel Macs do not require an update password; Apple Silicon Macs
-require the credentials of a local SecureToken/volume-owner account. The
-component does not fall back to asking the logged-in user for a password. If
-the credentials are missing or invalid, it stops with exit code `2`.
+require the credentials of a local APFS volume-owner account. The component
+does not put the password in a command-line argument or ask the logged-in user
+for it. Missing credentials fail pre-flight; invalid credentials are reported
+by Apple's update installer in the worker log.
 
 Monitor the full workflow:
 
@@ -279,9 +283,10 @@ sudo pgrep -af "softwareupdate|startosinstall"
 
 The main exit codes are:
 
-- `0`: the background update was started or no action was required
+- `0`: the worker started, no action was needed, a duplicate was skipped, or
+  an unsupported older macOS version was skipped
 - `1`: the LaunchDaemon could not be started
-- `2`: a pre-flight check failed
+- `2`: configuration or a pre-flight check failed
 
 Detailed download, installer and restart status is written to
 `/var/log/lipa-macos-upgrade.log`.
